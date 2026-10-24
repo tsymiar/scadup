@@ -14,22 +14,21 @@ jobs:
     matrix:
       linux:
         imageName: 'ubuntu-latest'
+        buildScript: 'bash make.sh'
       macos:
         imageName: 'macOS-latest'
+        buildScript: 'bash make.sh'
       windows:
         imageName: 'windows-latest'
+        buildScript: 'make.bat'
 
   steps:
   - checkout: self
 
+  # Agent.OS is Windows_NT on Windows, not Windows
   - script: netsh advfirewall set allprofiles state off
-    condition: eq(variables['Agent.OS'], 'Windows')
+    condition: eq(variables['Agent.OS'], 'Windows_NT')
     displayName: 'Disable runner firewall'
 
-  - script: bash make.sh
-    condition: ne(variables['Agent.OS'], 'Windows')
-    displayName: 'Build and smoke test (Linux / macOS)'
-
-  - script: make.bat
-    condition: eq(variables['Agent.OS'], 'Windows')
-    displayName: 'Build and smoke test (Windows)'
+  - script: $(buildScript)
+    displayName: 'Build and smoke test'
