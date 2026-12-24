@@ -1,9 +1,12 @@
 #ifndef SCADUP_LOGGING_H
 #define SCADUP_LOGGING_H
 
+#ifndef LOG_TAG
+#define LOG_TAG "scadup"
+#endif
+
 #ifdef _MSC_VER
-// MSVC flags localtime()/gmtime() as unsafe (C4996); the _s variants add nothing to a
-// printf-style logger.
+// MSVC flags localtime()/gmtime() as unsafe (C4996); the _s variants add nothing here
 #pragma warning(disable:4996)
 #endif
 
@@ -11,6 +14,7 @@
 #include <time.h>
 #include <stdarg.h>
 #include <string.h>
+#include <mutex>
 #ifdef _WIN32
 inline const char* basename(const char* name)
 {
@@ -22,7 +26,6 @@ inline const char* basename(const char* name)
 }
 #else
 #include <libgen.h>
-#pragma GCC diagnostic ignored "-Wformat"
 #endif
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -61,8 +64,42 @@ inline const char* basename(const char* name)
 #define LOCATE_ARGS(_module) _module,basename(const_cast<char*>(__FILE__)),__LINE__,__FUNCTION__
 #define LOCATE_FORMAT "[%s](%s:%d)[%s]: "
 #endif //NOLOCATE
-inline struct tm* times() { time_t now = time(NULL); static struct tm* local = NULL; local = localtime(&now); return local; }
-inline void logger(const char* fm, ...) { va_list args; va_start(args, fm); static_cast<void>(vprintf(fm, args)); va_end(args); static_cast<void>(printf("\n")); }
+inline struct tm* times()
+{
+    time_t now = time(NULL);
+    static thread_local struct tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+    return &local;
+#else
+    return localtime_r(&now, &local);
+#endif
+}
+#if defined(__GNUC__) || defined(__clang__)
+#define SCADUP_PRINTF_ATTR(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define SCADUP_PRINTF_ATTR(fmt, args)
+#endif
+inline void logger(const char* fm, ...) SCADUP_PRINTF_ATTR(1, 2);
+inline void logger(const char* fm, ...)
+{
+    // Serialize the whole line: broker/client threads share stdout
+    static std::mutex logMutex;
+    std::lock_guard<std::mutex> lock(logMutex);
+    va_list args;
+    va_start(args, fm);
+    static_cast<void>(vprintf(fm, args));
+    va_end(args);
+    static_cast<void>(printf("\n"));
+    static_cast<void>(fflush(stdout));
+}
+// The log macros concatenate TIME_FORMAT / LOCATE_FORMAT with a caller literal, which
+// clang cannot prove -- -Wformat-nonliteral is off, -Wformat stays on
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
 #define LOGD(fmt, ...) logger(TIME_FORMAT "[DEBUG]" LOCATE_FORMAT fmt, TIME_ARGS(times()), LOCATE_ARGS(LOG_TAG),##__VA_ARGS__)
 #define LOGI(fmt, ...) logger(TIME_FORMAT "[INFO]" LOCATE_FORMAT fmt, TIME_ARGS(times()), LOCATE_ARGS(LOG_TAG),##__VA_ARGS__)
 #define LOGW(fmt, ...) logger(TIME_FORMAT "[WARN]" LOCATE_FORMAT fmt, TIME_ARGS(times()), LOCATE_ARGS(LOG_TAG),##__VA_ARGS__)

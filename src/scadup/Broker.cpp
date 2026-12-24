@@ -19,8 +19,7 @@
 using namespace Scadup;
 
 /** "Give up" flag: set by abandon() and the SIGPIPE handler, read only by connect().
-    writes() ignores it on purpose -- broker and clients share this process, so honouring
-    it there would kill every relay write once Subscriber::exit() ran. */
+    writes() ignores it on purpose: broker and clients share this process. */
 std::atomic<bool> g_state{ false };
 
 char G_FlagValue[][0xc] = { "NONE", "BROKER", "PUBLISHER", "SUBSCRIBER", };
@@ -31,7 +30,8 @@ void signalCatch(int value)
 {
     if (value == SIGSEGV) {
         const char msg[] = "Segmentation fault caught!\n";
-        ::write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        const ssize_t written = ::write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)written;
         _exit(EXIT_FAILURE);
     }
     g_state = true;
@@ -61,6 +61,16 @@ bool sockValid(SOCKET s)
 #endif
 }
 
+std::string lastSockError()
+{
+    return sockError(SOCK_ERRNO);
+}
+
+std::string sockErrorOr(int code, const std::string& fallback)
+{
+    return code != 0 ? sockError(code) : fallback;
+}
+
 std::string sockError(int code)
 {
 #ifdef _WIN32
@@ -88,21 +98,86 @@ void Wait(unsigned int tms)
     std::this_thread::sleep_for(std::chrono::milliseconds(tms));
 }
 
+/* --- receiving -------------------------------------------------------------------- */
+
+/** One recv() with the EINTR retry folded in. Returns the byte count, 0 when the
+    peer closed, -1 on an error (errno is left set for the caller) */
+static ssize_t recvChunk(SOCKET sock, char* buf, size_t len)
+{
+    for (;;) {
+        const ssize_t n = ::recv(sock, buf, len, 0);
+        if (n >= 0 || !SOCK_EINTR(SOCK_ERRNO))
+            return n;
+    }
+}
+
 ssize_t sockRecvAll(SOCKET sock, void* data, size_t len)
 {
     auto* buf = static_cast<char*>(data);
     size_t got = 0;
     while (got < len) {
-        ssize_t n = ::recv(sock, buf + got, len - got, 0);
+        const ssize_t n = recvChunk(sock, buf + got, len - got);
+        if (n <= 0)
+            break; // peer closed, or a receive timeout truncated the message
+        got += static_cast<size_t>(n);
+    }
+    return static_cast<ssize_t>(got);
+}
+
+/** Reads exactly len bytes. A timeout with nothing read yet only means idle; one in the
+    middle of a message is fatal, the stream is out of sync from there on.
+    deadline bounds the wait (the registration handshake uses it); a default
+    constructed time point means no bound. The socket's short SO_RCVTIMEO serves as
+    the idle tick, so both shutdown and timeout stay prompt */
+static bool recvExact(SOCKET sock, void* data, size_t len, const std::atomic<bool>& active,
+                      std::chrono::steady_clock::time_point deadline = {})
+{
+    auto* buf = static_cast<char*>(data);
+    const bool bounded = deadline != std::chrono::steady_clock::time_point{};
+    size_t got = 0;
+    while (got < len) {
+        if (!active.load())
+            return false; // broker is shutting down
+        if (bounded && std::chrono::steady_clock::now() >= deadline)
+            return false; // the registration deadline passed
+        const ssize_t n = recvChunk(sock, buf + got, len - got);
         if (n > 0) {
             got += static_cast<size_t>(n);
             continue;
         }
-        if (n < 0 && SOCK_EINTR(SOCK_ERRNO))
-            continue;
-        break; // peer closed, or a receive timeout truncated the message
+        if (n == 0)
+            return false; // peer closed
+        const int err = SOCK_ERRNO;
+        if (SOCK_EAGAIN(err)) {
+            if (got > 0)
+                return false; // half a message arrived
+            continue; // idle: wait for the next tick
+        }
+        return false;
     }
-    return static_cast<ssize_t>(got);
+    return true;
+}
+
+/** Reads the next header of a peer connection. A keep-alive frame carries no payload
+    and is skipped here; a quit ends the connection. Returns false when the connection
+    is over or the peer asked to quit */
+static bool recvPeerHeader(SOCKET sock, Header& head, const std::atomic<bool>& active,
+                            const char* role, const char* ip, unsigned short port)
+{
+    for (;;) {
+        if (!recvExact(sock, &head, HEAD_SIZE, active)) {
+            if (active.load())
+                LOGI("%s %s:%u connection ended: %s", role, ip, port,
+                    lastSockError().c_str());
+            return false;
+        }
+        if (head.cmd == CMD_QUIT) {
+            LOGI("%s %s:%u quit", role, ip, port);
+            return false;
+        }
+        if (head.cmd != CMD_KEEPALIVE)
+            return true;
+    }
 }
 
 ssize_t Scadup::writes(SOCKET socket, const void* data, size_t len)
@@ -133,8 +208,7 @@ ssize_t Scadup::writes(SOCKET socket, const void* data, size_t len)
     return static_cast<ssize_t>(sent);
 }
 
-/** Winsock takes milliseconds straight, POSIX wants a timeval -- the only difference
-    between the two directions, hence one helper for both */
+/** Winsock takes milliseconds straight, POSIX wants a timeval */
 bool setSockTimeout(SOCKET sock, unsigned int ms, SockTimeout dir)
 {
     const int option = (dir == TIMEOUT_RECV) ? SO_RCVTIMEO : SO_SNDTIMEO;
@@ -170,22 +244,20 @@ bool Scadup::makeSocket(SOCKET& socket)
     if (!sockValid(socket)) {
         int err = SOCK_ERRNO;
         LOGE("Generating socket fail(%s).",
-            (err != 0 ? sockError(err).c_str() : std::to_string(socket).c_str()));
+            sockErrorOr(err, std::to_string(socket)).c_str());
         status = false;
     }
 #ifndef _WIN32
     else if (fcntl(socket, F_SETFD, FD_CLOEXEC) < 0) {
-        // Keeps the fd out of forked/exec'd children: one holding the listener would
-        // leave the port bound after exit(), so the documented restart fails.
+        // Keeps the fd out of exec'd children, which would keep the port bound
         LOGW("Setting FD_CLOEXEC on socket %d fail(%s).", (int)socket,
-            sockError(SOCK_ERRNO).c_str());
+            lastSockError().c_str());
     }
 #endif
     return status;
 }
 
-/** Capped: uncapped doubling both outgrows the unsigned int the delay is passed in and
-    makes an unreachable broker look like a hang */
+/** Capped: uncapped doubling outgrows the unsigned int the delay is passed in */
 static unsigned int connectBackoff(unsigned int tries)
 {
     unsigned int backoff = Time100ms;
@@ -221,7 +293,7 @@ int Scadup::connect(const char* ip, unsigned short port, unsigned int total)
         if (tries >= total) {
             int err = SOCK_ERRNO;
             LOGE("Retrying to connect (times=%d, %s).", tries,
-                (err != 0 ? sockError(err).c_str() : "No error"));
+                sockErrorOr(err, "No error").c_str());
             Close(sock);
             return -2;
         }
@@ -238,9 +310,8 @@ int Scadup::connect(const char* ip, unsigned short port, unsigned int total)
     return sock;
 }
 
-/** True when `ip` is one of this host's own IPv4 addresses, loopback excluded -- a
-    127.0.0.1 self-connection is a legitimate single-device test. Flags the usual
-    misconfiguration of pointing the broker at the device's own LAN IP, which gets EPIPE. */
+/** True when `ip` is one of this host's own IPv4 addresses, loopback excluded.
+    Flags the usual misconfiguration of pointing the broker at the device's own LAN IP. */
 static bool isOwnLanAddress(const char* ip)
 {
 #ifdef _WIN32
@@ -278,22 +349,20 @@ SOCKET Scadup::socket2Broker(const char* ip, unsigned short port, uint64_t& ssid
              "not your own (self-connection to a LAN IP fails with EPIPE).", ip, port);
     SOCKET socket = connect(ip, port, timeout);
     if (!sockValid(socket)) {
-        LOGE("Connect fail: %d, %s!", (int)socket, sockError(SOCK_ERRNO).c_str());
+        LOGE("Connect fail: %d, %s!", (int)socket, lastSockError().c_str());
         return -1;
     }
-    // Bound the banner read: a broker that accepts but never answers, or a connection
-    // that died mid-handshake, must not block the caller forever.
+    // Bound the banner read: a broker that accepts but never answers must not block us
     setSockTimeout(socket, REGISTER_TIMEOUT_MS, TIMEOUT_RECV);
     Header head{ };
     // Read the whole header before trusting any field of it
     ssize_t size = sockRecvAll(socket, &head, HEAD_SIZE);
     if (size != (ssize_t)HEAD_SIZE) {
-        LOGE("Recv fail(%zd), close %d: %s", size, (int)socket, sockError(SOCK_ERRNO).c_str());
+        LOGE("Recv fail(%zd), close %d: %s", size, (int)socket, lastSockError().c_str());
         Close(socket);
         return -3;
     }
-    // Blocking reads again: subscribers rely on recv() blocking until a whole message
-    // arrives, and a quiet connection is never dropped.
+    // Blocking reads again: subscribers rely on recv() blocking until a message arrives
     setSockTimeout(socket, 0, TIMEOUT_RECV);
     // Leave ssid at 0 on a mismatched banner: the broker then rejects the registration
     if (head.size == HEAD_SIZE && head.flag == BROKER)
@@ -318,6 +387,10 @@ Broker& Broker::instance()
 
 int Broker::setup(unsigned short port)
 {
+    if (m_active.load()) {
+        LOGW("broker already running");
+        return -1;
+    }
 #ifndef _WIN32
     signal(SIGPIPE, signalCatch);
 #endif
@@ -329,13 +402,13 @@ int Broker::setup(unsigned short port)
     }
 
 #ifndef _WIN32
-    /** Lets setup() rebind after exit() while the port sits in TIME_WAIT. Windows is
-        excluded: there it also acts as SO_REUSEPORT and would let another process take
+    /** Lets setup() rebind after exit() while the port sits in TIME_WAIT. Excluded on
+        Windows: there it also acts as SO_REUSEPORT and would let another process take
         the port. */
     int reuse = 1;
     if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR,
                    reinterpret_cast<const char*>(&reuse), sizeof(reuse)) < 0) {
-        LOGW("setsockopt(SO_REUSEADDR) (%s).", sockError(SOCK_ERRNO).c_str());
+        LOGW("setsockopt(SO_REUSEADDR) (%s).", lastSockError().c_str());
     }
 #endif
 
@@ -346,7 +419,7 @@ int Broker::setup(unsigned short port)
     if (::bind(sock, reinterpret_cast<struct sockaddr*>(&local), sizeof(local)) < 0) {
         int err = SOCK_ERRNO;
         LOGE("Binding socket (%s).",
-            (err != 0 ? sockError(err).c_str() : std::to_string(sock).c_str()));
+            sockErrorOr(err, std::to_string(sock)).c_str());
         Close(sock);
         return -2;
     }
@@ -355,7 +428,7 @@ int Broker::setup(unsigned short port)
     if (listen(sock, backlog) < 0) {
         int err = SOCK_ERRNO;
         LOGE("listening socket (%s).",
-            (err != 0 ? sockError(err).c_str() : std::to_string(sock).c_str()));
+            sockErrorOr(err, std::to_string(sock)).c_str());
         Close(sock);
         return -3;
     }
@@ -363,13 +436,10 @@ int Broker::setup(unsigned short port)
     m_socket = sock;
     m_active = true;
 
-    std::thread check([&](Broker* b)->void {
-        if (b != nullptr)
-            b->checkAlive(&m_active);
-        }, this);
-    if (check.joinable()) {
-        check.detach();
+    if (m_checkThread.joinable()) {
+        m_checkThread.join();
     }
+    m_checkThread = std::thread([this]() { checkAlive(&m_active); });
 
     auto size = static_cast<socklen_t>(sizeof(local));
     getsockname(sock, reinterpret_cast<struct sockaddr*>(&local), &size);
@@ -385,15 +455,54 @@ uint64_t Broker::setSession(const std::string& addr, unsigned short port, SOCKET
         | (uint64_t)(ip & 0xffffffff);
 }
 
-void Broker::taskAllot(const Network& work)
+void Broker::taskAllot(const Network& work, uint64_t expectedSsid)
 {
-    // One thread per peer: a stuck subscriber must not block the accept loop or others
-    std::thread task([this](Network peer) -> void {
-        handlePeer(peer);
-        }, work);
-    if (task.joinable()) {
-        task.detach();
+    // One thread per peer: keep it joinable so exit() can retire handlers before fd reuse.
+    std::lock_guard<std::mutex> lock(m_peerMutex);
+    m_peerThreads.emplace_back([this](Network peer, uint64_t ssid) -> void {
+        handleRegistration(peer, ssid);
+        }, work, expectedSsid);
+}
+
+void Broker::handleRegistration(Network peer, uint64_t expectedSsid)
+{
+    // Off the accept loop: a silent peer must not stall the other connections
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(REGISTER_TIMEOUT_MS);
+    Header head{ };
+    const bool got = recvExact(peer.socket, &head, HEAD_SIZE, m_active, deadline);
+    if (!m_active) {
+        Close(peer.socket);
+        return;
     }
+    if (!got) {
+        LOGE("Recv registration fail from %s:%u, close %d", peer.IP, peer.PORT, (int)peer.socket);
+        Close(peer.socket);
+        return;
+    }
+    if (head.ssid != expectedSsid) {
+        LOGE("Registration ssid 0x%016llx mismatch (expect 0x%016llx), close %d",
+            static_cast<unsigned long long>(head.ssid),
+            static_cast<unsigned long long>(expectedSsid), (int)peer.socket);
+        Close(peer.socket);
+        return;
+    }
+    if (head.flag != PUBLISHER && head.flag != SUBSCRIBER) {
+        LOGE("Registration flag %s not supported, close %d", GET_FLAG(head.flag), (int)peer.socket);
+        Close(peer.socket);
+        return;
+    }
+    peer.head = head;
+    // Steady state: a handler thread notices a dead peer within a second
+    setSockTimeout(peer.socket, PEER_TIMEOUT_MS, TIMEOUT_RECV);
+    setSockTimeout(peer.socket, PEER_TIMEOUT_MS, TIMEOUT_SEND);
+    // The id takes this peer offline: the socket number is recycled
+    peer.id = addNetwork(peer);
+    LOGI("a new %s (%s:%d) %d set to Networks, topic=0x%04x, dst=0x%llx, ssid=0x%016llx, size=%u.",
+        GET_FLAG(head.flag), peer.IP, peer.PORT, (int)peer.socket, head.topic,
+        static_cast<unsigned long long>(head.dst),
+        static_cast<unsigned long long>(expectedSsid), head.size);
+    handlePeer(peer);
 }
 
 void Broker::handlePeer(Network peer)
@@ -408,55 +517,15 @@ void Broker::handlePeer(Network peer)
     }
 }
 
-/** Reads exactly len bytes. A timeout with nothing read yet only means idle; one in the
-    middle of a message is fatal, the stream is out of sync from there on. */
-static bool recvExact(SOCKET sock, void* data, size_t len, const std::atomic<bool>& active)
-{
-    auto* buf = static_cast<char*>(data);
-    size_t got = 0;
-    while (got < len) {
-        ssize_t n = ::recv(sock, buf + got, len - got, 0);
-        if (n > 0) {
-            got += static_cast<size_t>(n);
-            continue;
-        }
-        if (n == 0)
-            return false; // peer closed
-        int err = SOCK_ERRNO;
-        if (SOCK_EINTR(err))
-            continue;
-        if (SOCK_EAGAIN(err)) {
-            if (got > 0)
-                return false; // half a message arrived
-            if (!active.load())
-                return false; // broker is shutting down
-            continue; // idle: wait for the next tick
-        }
-        return false;
-    }
-    return true;
-}
-
 void Broker::handlePublisher(Network pub)
 {
     LOGI("publisher %s:%u online, topic=0x%04x", pub.IP, pub.PORT, pub.head.topic);
     const size_t sz1 = sizeof(Message::Payload::status);
-    // One iteration per message; the connection stays open, so only the first publish
-    // costs a handshake.
+    // One iteration per message; the connection stays open
     while (m_active) {
         Header head{ };
-        if (!recvExact(pub.socket, &head, HEAD_SIZE, m_active)) {
-            if (m_active)
-                LOGI("publisher %s:%u connection ended: %s", pub.IP, pub.PORT,
-                    sockError(SOCK_ERRNO).c_str());
+        if (!recvPeerHeader(pub.socket, head, m_active, "publisher", pub.IP, pub.PORT))
             break;
-        }
-        if (head.cmd == CMD_QUIT) {
-            LOGI("publisher %s:%u quit", pub.IP, pub.PORT);
-            break;
-        }
-        if (head.cmd == CMD_KEEPALIVE)
-            continue;
         if (head.size < HEAD_SIZE || head.size > HEAD_SIZE + sz1 + MAX_PAYLOAD) {
             // A bogus size means the stream is out of sync: drop the connection
             LOGE("publisher %s:%u message size %u out of range", pub.IP, pub.PORT, head.size);
@@ -477,7 +546,7 @@ void Broker::handlePublisher(Network pub)
                 msg.payload.content = body.data() + sz1;
         }
         const int delivered = dispatch(msg);
-        // The ack doubles as the delivery count, which is what makes unicast verifiable
+        // The ack doubles as the delivery count, which makes unicast verifiable
         Header ack{ };
         ack.flag = BROKER;
         ack.cmd = (delivered > 0 || head.dst == 0) ? CMD_ACK : CMD_ERROR;
@@ -485,8 +554,7 @@ void Broker::handlePublisher(Network pub)
         ack.topic = head.topic;
         ack.ssid = head.ssid;
         ack.dst = head.dst;
-        // Under sockLock: exit() closes publisher sockets under the same lock, so an
-        // ack cannot land on a reused fd
+        // Under sockLock: exit() closes publisher sockets under the same lock
         bool ackOk = false;
         if (pub.sockLock != nullptr) {
             std::lock_guard<std::mutex> lock(*pub.sockLock);
@@ -508,18 +576,8 @@ void Broker::handleSubscriber(Network sub)
         sub.IP, sub.PORT, sub.head.topic, static_cast<unsigned long long>(sub.head.dst));
     while (m_active) {
         Header head{ };
-        if (!recvExact(sub.socket, &head, HEAD_SIZE, m_active)) {
-            if (m_active)
-                LOGI("subscriber %s:%u connection ended: %s", sub.IP, sub.PORT,
-                    sockError(SOCK_ERRNO).c_str());
+        if (!recvPeerHeader(sub.socket, head, m_active, "subscriber", sub.IP, sub.PORT))
             break;
-        }
-        if (head.cmd == CMD_QUIT) {
-            LOGI("subscriber %s:%u quit", sub.IP, sub.PORT);
-            break;
-        }
-        if (head.cmd == CMD_KEEPALIVE)
-            continue;
         // A data header from a subscriber is a (re)subscribe
         updateSubscription(sub.id, head);
         LOGI("subscriber %s:%u subscribed topic=0x%04x dst=0x%llx",
@@ -544,8 +602,8 @@ static int sendMessage(SOCKET sock, const Message& msg)
 
 int Broker::dispatch(const Message& msg)
 {
-    // Snapshot the subscribers, then write without m_lock: each peer's sockLock is what
-    // keeps its socket usable
+    // Snapshot the subscribers, then write without m_lock: each peer's sockLock keeps
+    // its socket usable
     std::vector<Network> subs;
     {
         std::lock_guard<std::mutex> lock(m_lock);
@@ -555,7 +613,7 @@ int Broker::dispatch(const Message& msg)
                 if (sub.active == nullptr || !sub.active->load())
                     continue;
                 if (msg.head.dst != 0) {
-                    // one-to-one: match the registered dst id, or the ssid directly
+                    // one-to-one: match the dst id, or the ssid directly
                     if (sub.head.dst != msg.head.dst && sub.head.ssid != msg.head.dst)
                         continue;
                 } else if (sub.head.topic != msg.head.topic) {
@@ -574,11 +632,9 @@ int Broker::dispatch(const Message& msg)
     for (auto& sub : subs) {
         bool ok = false;
         if (sub.sockLock != nullptr) {
-            // Lock order is always m_lock -> sockLock; hence setOffline() runs after
-            // this lock is out of scope.
+            // Lock order is always m_lock -> sockLock
             std::lock_guard<std::mutex> lock(*sub.sockLock);
-            // Re-check here: setOffline() may have closed this fd while we waited for
-            // the lock, and the number may belong to a newer connection
+            // Re-check: setOffline() may have closed this fd while we waited for the lock
             if (sub.active != nullptr && sub.active->load() && sockValid(sub.socket))
                 ok = (sendMessage(sub.socket, msg) == 0);
         }
@@ -617,6 +673,23 @@ void Broker::updateSubscription(uint64_t id, const Header& head)
     }
 }
 
+/** Takes one peer offline: the shared flag goes first, so a dispatch() waiting for
+    the peer lock re-checks it and never writes to a reused fd. The socket is closed
+    under that same lock, so no send is in flight on it. */
+static void closePeer(Network& peer)
+{
+    if (peer.active != nullptr)
+        peer.active->store(false);
+    if (peer.sockLock == nullptr)
+        return;
+    std::lock_guard<std::mutex> sl(*peer.sockLock);
+    if (sockValid(peer.socket)) {
+        shutdown(peer.socket, SHUT_RDWR);
+        Close(peer.socket);
+        peer.socket = 0;
+    }
+}
+
 void Broker::setOffline(uint64_t id)
 {
     std::lock_guard<std::mutex> lock(m_lock);
@@ -624,18 +697,7 @@ void Broker::setOffline(uint64_t id)
         for (auto& wk : wks.second) {
             if (wk.id != id)
                 continue;
-            // Flip the shared flag before closing: a dispatch() waiting for sockLock
-            // re-checks it and must not write to a reused fd
-            if (wk.active != nullptr)
-                wk.active->store(false);
-            // Close under the peer's sockLock so no send is in flight on it
-            if (wk.sockLock != nullptr) {
-                std::lock_guard<std::mutex> sl(*wk.sockLock);
-                if (sockValid(wk.socket)) {
-                    Close(wk.socket);
-                    wk.socket = 0;
-                }
-            }
+            closePeer(wk);
             LOGI("client %s:%u will delete later soon.", wk.IP, wk.PORT);
             return;
         }
@@ -682,17 +744,14 @@ int Broker::broker()
         }
         FD_ZERO(&fdset); // select() rewrites fdset, so it is zeroed again every round
         FD_SET(listener, &fdset);
-        // 200ms: select() need not return when the fd gets closed, and a long timeout
-        // drags out the stop
+        // 200ms: select() need not return when the fd gets closed
         timeval timeout = { 0, 200 * 1000 };
         int ready = select((int)(listener + 1), &fdset, nullptr, nullptr, &timeout);
         if (ready <= 0) {
-            // Timed out, interrupted, or exit() already closed this fd (EBADF):
-            // go back and re-check m_active
+            // Timed out, interrupted, or exit() already closed this fd (EBADF)
             continue;
         }
-        /** Only accept if it is still our listener: exit() may have closed it and the
-            number may have been reused */
+        /** Only accept if it is still our listener: exit() may have closed it */
         if (!m_active || m_socket != listener) {
             continue;
         }
@@ -702,12 +761,10 @@ int Broker::broker()
             SOCKET sockNew = ::accept(listener, reinterpret_cast<struct sockaddr*>(&peer), &socklen);
             if (!sockValid(sockNew)) {
                 int err = SOCK_ERRNO;
-                LOGE("Socket accept (%s).", (err != 0 ? sockError(err).c_str() : std::to_string((int)sockNew).c_str()));
+                LOGE("Socket accept (%s).", sockErrorOr(err, std::to_string((int)sockNew)).c_str());
                 /** One failed accept() must not end the loop: nothing would ever accept
-                    again and every later subscribe would fail silently. Retry after a
-                    transient error (sleeping first when out of descriptors, or select()
-                    reports it readable at once and this spins); anything else means the
-                    listener is gone. */
+                    again. Retry a transient error (sleep when out of descriptors, or
+                    select() spins); anything else means the listener is gone. */
                 if (SOCK_EACCEPT_RETRY(err)) {
                     continue;
                 }
@@ -717,8 +774,7 @@ int Broker::broker()
                 }
                 return -1;
             } else if (!m_active) {
-                /* exit() already ran: an accepted socket holds the listening port, so
-                   handing it to a handler would break the next bind() */
+                /* exit() already ran: this socket holds the port and would break bind() */
                 Close(sockNew);
                 continue;
             } else {
@@ -728,8 +784,8 @@ int Broker::broker()
                 // Same as the listener: an exec'd child must not keep this peer alive
                 fcntl(sockNew, F_SETFD, FD_CLOEXEC);
 #endif
-                // A peer that never registers must not stall the accept loop
-                setSockTimeout(sockNew, REGISTER_TIMEOUT_MS, TIMEOUT_RECV);
+                // Short idle ticks let handleRegistration notice exit() promptly
+                setSockTimeout(sockNew, Time100ms * 2, TIMEOUT_RECV);
                 Network work = { };
                 getpeername(sockNew, reinterpret_cast<struct sockaddr*>(&peer), &socklen);
                 char addr[INET_ADDRSTRLEN] = { 0 };
@@ -745,52 +801,18 @@ int Broker::broker()
                 ssize_t len = writes(sockNew, &head, HEAD_SIZE);
                 if (len != (ssize_t)HEAD_SIZE) {
                     int err = SOCK_ERRNO;
-                    // Expected: the peer connected and vanished before the banner
-                    // (ECONNRESET / EPIPE / ETIMEDOUT). Info, not warn -- a client that
-                    // drops mid-handshake must not look like a broker fault.
+                    // Expected: the peer vanished before the banner. Info, not warn:
+                    // a client dropping mid-handshake must not look like a broker fault.
                     LOGI("sock %d (peer %s:%u) left before banner: sent %zd, err %d: %s.",
                         (int)sockNew, work.IP, work.PORT, len, err, sockError(err).c_str());
                     Close(sockNew);
                     continue;
                 }
-                // Registration handshake: the peer's first header says who it is
-                memset(&head, 0, sizeof(head));
-                ssize_t size = sockRecvAll(sockNew, &head, HEAD_SIZE);
-                if (size != (ssize_t)HEAD_SIZE) {
-                    LOGE("Recv registration fail(%zd), close %d: %s", size, (int)sockNew,
-                        sockError(SOCK_ERRNO).c_str());
-                    Close(sockNew);
-                    continue;
-                }
-                if (head.ssid != ssid) {
-                    LOGE("Registration ssid 0x%08x mismatch (expect 0x%08x), close %d",
-                        static_cast<unsigned long long>(head.ssid),
-                        static_cast<unsigned long long>(ssid), (int)sockNew);
-                    Close(sockNew);
-                    continue;
-                }
-                if (head.flag != PUBLISHER && head.flag != SUBSCRIBER) {
-                    LOGE("Registration flag %s not supported, close %d",
-                        GET_FLAG(head.flag), (int)sockNew);
-                    Close(sockNew);
-                    continue;
-                }
+                // Registration runs on its own thread, so a silent peer cannot stall accept()
                 work.socket = sockNew;
-                work.head = head;
                 work.active = std::make_shared<std::atomic<bool>>(true);
                 work.sockLock = std::make_shared<std::mutex>();
-                // Steady state: a handler thread notices a dead peer within a second
-                // instead of blocking on it forever
-                setSockTimeout(sockNew, PEER_TIMEOUT_MS, TIMEOUT_RECV);
-                setSockTimeout(sockNew, PEER_TIMEOUT_MS, TIMEOUT_SEND);
-                // The id, not the socket number, takes this peer offline: the number is
-                // recycled for the next connection
-                work.id = addNetwork(work);
-                taskAllot(work);
-                LOGI("a new %s (%s:%d) %d set to Networks, topic=0x%04x, dst=0x%llx, ssid=0x%016llx, size=%u.",
-                    GET_FLAG(head.flag), work.IP, work.PORT, (int)work.socket, head.topic,
-                    static_cast<unsigned long long>(head.dst),
-                    static_cast<unsigned long long>(ssid), head.size);
+                taskAllot(work, ssid);
             }
         }
     }
@@ -805,24 +827,37 @@ void Broker::exit()
         std::lock_guard<std::mutex> lock(m_lock);
         for (auto& wks : m_networks) {
             for (auto& wk : wks.second) {
-                if (wk.sockLock != nullptr) {
-                    // Close under the peer's sockLock: a handler thread may be
-                    // mid-send on this very socket
-                    std::lock_guard<std::mutex> sl(*wk.sockLock);
-                    if (sockValid(wk.socket)) {
-                        Close(wk.socket);
-                        wk.socket = 0;
-                    }
-                }
-                if (wk.active != nullptr)
-                    wk.active->store(false);
+                // Close under the peer's sockLock: a handler may be mid-send on it
+                closePeer(wk);
             }
         }
         m_networks.clear();
     }
 
-    if (sockValid(m_socket)) {
-        Close(m_socket);
-        m_socket = INVALID_FD;
+    const SOCKET listener = m_socket.exchange(INVALID_FD);
+    if (sockValid(listener)) {
+        shutdown(listener, SHUT_RDWR);
+        Close(listener);
+    }
+
+    std::vector<std::thread> peers;
+    {
+        std::lock_guard<std::mutex> lock(m_peerMutex);
+        peers.swap(m_peerThreads);
+    }
+    for (auto& peer : peers) {
+        if (!peer.joinable()) continue;
+        if (peer.get_id() == std::this_thread::get_id()) {
+            peer.detach();
+        } else {
+            peer.join();
+        }
+    }
+    if (m_checkThread.joinable()) {
+        if (m_checkThread.get_id() == std::this_thread::get_id()) {
+            m_checkThread.detach();
+        } else {
+            m_checkThread.join();
+        }
     }
 }

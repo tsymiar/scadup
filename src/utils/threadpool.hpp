@@ -31,26 +31,25 @@ private:
     std::vector<std::thread> m_workers = { };
     std::queue<std::function<void()>> m_tasks = { };
     std::mutex m_queueMutex{ };
-    /** Serializes stop(): two threads joining the same std::thread objects throws
-        system_error -> terminate */
+    /** Serializes stop(): two threads joining the same std::thread throws -> terminate */
     std::mutex m_thrMutex{ };
     std::condition_variable m_condition{ };
     std::atomic<bool> m_stopPool;
 };
 
-threadpool::threadpool() : m_stopPool(false) {}
+inline threadpool::threadpool() : m_stopPool(false) {}
 
-threadpool::~threadpool() {}
+inline threadpool::~threadpool() { stop(); }
 
-void threadpool::start(size_t threads)
+inline void threadpool::start(size_t threads)
 {
-    // Serialized with stop(): clearing the flag while stop() joins would keep the workers
-    // taking tasks, so the join never returns.
+    // Serialized with stop(): clearing the flag while stop() joins would keep the
+    // workers taking tasks, so the join never returns
     std::unique_lock<std::mutex> guard(m_thrMutex);
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
         // A restart only clears the flag: appending threads would make the next stop()
-        // join already-joined objects (std::system_error -> terminate).
+        // join already-joined objects
         if (!m_workers.empty()) {
             m_stopPool = false;
             return;
@@ -70,8 +69,7 @@ void threadpool::start(size_t threads)
                     task = std::move(this->m_tasks.front());
                     this->m_tasks.pop();
                 }
-                // An exception escaping a task reaches the top of the thread and calls
-                // std::terminate.
+                // An exception escaping a task would reach the thread top: std::terminate
                 try {
                     task();
                 } catch (const std::exception& e) {
@@ -89,8 +87,7 @@ void threadpool::enqueue(F&& f)
 {
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
-        // Drop the task when stopped: no worker will pick it up and everything it
-        // captured would leak
+        // Drop the task when stopped: no worker will pick it up
         if (m_stopPool) return;
         m_tasks.emplace(std::forward<F>(f));
     }
@@ -109,8 +106,8 @@ auto threadpool::enqueue(F&& f, Args&&... args)
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
 
-        // Stopped: drop the task and return an invalid future. Throwing is not an option
-        // -- an exception reaching the top of a std::thread is std::terminate.
+        // Stopped: drop the task and return an invalid future. Throwing would reach the
+        // thread top: std::terminate
         if (m_stopPool) {
             task.reset();
             return std::future<return_type>();
@@ -122,13 +119,12 @@ auto threadpool::enqueue(F&& f, Args&&... args)
     return fres;
 }
 
-void threadpool::stop()
+inline void threadpool::stop()
 {
     std::unique_lock<std::mutex> guard(m_thrMutex);
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
-        // A second stop() would join already-joined threads (std::system_error ->
-        // terminate), so return early once everything is already stopped
+        // A second stop() would join already-joined threads, so return early
         if (m_stopPool && m_workers.empty()) return;
         m_stopPool = true;
     }
@@ -138,8 +134,7 @@ void threadpool::stop()
             worker.join();
         }
     }
-    // start() uses "is m_workers empty" to decide whether to spawn, so terminated
-    // objects must not stay
+    // start() uses "is m_workers empty" to decide whether to spawn, so clear them
     m_workers.clear();
     std::unique_lock<std::mutex> lock(m_queueMutex);
     std::queue<std::function<void()>> empty;

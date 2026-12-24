@@ -2,7 +2,6 @@
 
 #include <cstring>
 #include <string>
-#include <vector>
 
 #define LOG_TAG "Publisher"
 #include "../utils/logging.h"
@@ -40,7 +39,7 @@ int Publisher::setup(const char* ip, unsigned short port)
     head.cmd = CMD_DATA;
     head.size = HEAD_SIZE;
     if (writes(m_socket, &head, HEAD_SIZE) != (ssize_t)HEAD_SIZE) {
-        LOGE("Register to broker fail: %s", sockError(SOCK_ERRNO).c_str());
+        LOGE("Register to broker fail: %s", lastSockError().c_str());
         Close(m_socket);
         m_socket = INVALID_FD;
         return -2;
@@ -76,9 +75,10 @@ int Publisher::publish(uint32_t topic, const std::string& payload, uint64_t dst)
         return -4;
     }
     const size_t sz1 = sizeof(Message::Payload::status);
-    // Wire layout: [Header][status][content] -- head.size covers all of it
+    // Wire layout: [Header][status][content], head.size covers all of it.
+    // The prefix and the caller's string go out as they are, without copying the payload.
     const size_t total = HEAD_SIZE + sz1 + size;
-    std::vector<uint8_t> buffer(total);
+    char prefix[HEAD_SIZE + sizeof(Message::Payload::status)] = { };
     Header head{ };
     head.ssid = m_ssid;
     head.size = static_cast<uint32_t>(total);
@@ -86,14 +86,13 @@ int Publisher::publish(uint32_t topic, const std::string& payload, uint64_t dst)
     head.flag = PUBLISHER;
     head.cmd = CMD_DATA;
     head.dst = dst;
-    memcpy(buffer.data(), &head, HEAD_SIZE);
-    memcpy(buffer.data() + HEAD_SIZE, "OK", 2);
-    memset(buffer.data() + HEAD_SIZE + 2, 0, sz1 - 2);
-    memcpy(buffer.data() + HEAD_SIZE + sz1, payload.data(), size);
+    memcpy(prefix, &head, HEAD_SIZE);
+    memcpy(prefix + HEAD_SIZE, "OK", 2);
 
     m_delivered = -1;
-    if (writes(m_socket, buffer.data(), total) != (ssize_t)total) {
-        LOGE("Writes fail: %s", sockError(SOCK_ERRNO).c_str());
+    if (writes(m_socket, prefix, sizeof(prefix)) != (ssize_t)sizeof(prefix)
+        || writes(m_socket, payload.data(), size) != (ssize_t)size) {
+        LOGE("Writes fail: %s", lastSockError().c_str());
         Close(m_socket);
         m_socket = INVALID_FD;
         return -3;
@@ -110,7 +109,7 @@ int Publisher::waitAck()
     if (len != (ssize_t)HEAD_SIZE) {
         // Drop the connection: the leftover bytes of a half header would corrupt the next
         LOGE("No delivery report (%zd), close %d: %s", len, (int)m_socket,
-            sockError(SOCK_ERRNO).c_str());
+            lastSockError().c_str());
         Close(m_socket);
         m_socket = INVALID_FD;
         return -1;

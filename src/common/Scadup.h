@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 /* --- platform: headers and the types POSIX takes for granted ------------------------- */
@@ -25,8 +26,7 @@ typedef int socklen_t;
 #define SHUT_RDWR SD_BOTH
 #endif
 #ifdef _MSC_VER
-// MSVC has no ssize_t; the width must match what %zd reads back (64-bit on Win64),
-// or sizes print as garbage.
+// MSVC has no ssize_t; the width must match what %zd reads back (64-bit on Win64).
 #ifdef _WIN64
 typedef __int64 ssize_t;
 #else
@@ -54,8 +54,7 @@ using SOCKET = int;
 #define SOCK_EINTR(e)   ((e) == WSAEINTR)
 /** Listener is intact and the pending connection is off the queue: retry at once */
 #define SOCK_EACCEPT_RETRY(e) (SOCK_ECLOSED(e) || SOCK_EINTR(e) || SOCK_EAGAIN(e))
-/** Out of descriptors or buffers: sleep before retrying, or select() reports the
-    connection readable at once and this spins */
+/** Out of descriptors or buffers: sleep before retrying, or select() spins */
 #define SOCK_EACCEPT_BUSY(e)  ((e) == WSAEMFILE || (e) == WSAENOBUFS)
 #else
 #define INVALID_FD (-1)
@@ -70,12 +69,16 @@ using SOCKET = int;
 #endif
 
 /* --- socket helpers shared by the broker and its clients ----------------------------- */
-/** Declarations only -- the bodies live in scadup/Broker.cpp, which keeps the platform
-    #ifdefs in one file. */
-    /** Reads exactly len bytes; fewer means EOF or an error, and the stream can no longer be
-        trusted, so callers drop the connection. */
+/** Declarations only -- the bodies live in scadup/Broker.cpp, which keeps the
+    platform #ifdefs in one file. */
+    /** Reads exactly len bytes; fewer means EOF or an error, so the caller drops the connection. */
 extern ssize_t sockRecvAll(SOCKET, void*, size_t);
+/** The text of a socket error code */
 extern std::string sockError(int);
+/** The text of the last socket error */
+extern std::string lastSockError();
+/** The text of a socket error code, or `fallback` when the code is 0 */
+extern std::string sockErrorOr(int, const std::string& fallback);
 extern bool sockValid(SOCKET);
 /** Sleeps for tms milliseconds */
 extern void Wait(unsigned int);
@@ -91,6 +94,8 @@ extern bool setSockTimeout(SOCKET, unsigned int, SockTimeout);
 const unsigned int Time100ms = 100;
 /** Cap of the connect() backoff, which doubles from Time100ms up to it */
 const unsigned int CONNECT_BACKOFF_MAX_MS = 1000;
+
+class threadpool;
 
 namespace Scadup {
     /* --- wire protocol --------------------------------------------------------------- */
@@ -116,8 +121,7 @@ namespace Scadup {
         uint32_t size;
         uint32_t topic;
         volatile uint64_t ssid; // ssid = (port | key | ip), sender session id
-        /** One-to-one target: the subscriber's dst id or its ssid; 0 broadcasts to the
-            whole topic */
+        /** One-to-one target: the subscriber's dst id or ssid; 0 broadcasts to the topic */
         uint64_t dst = 0;
     } __attribute__((aligned(4)));
     struct Message {
@@ -125,19 +129,16 @@ namespace Scadup {
         struct Payload {
             char status[8];
             char* content = nullptr;
-            /** Length of content; it is NUL-terminated too, but a payload may contain
-                zeros, so this -- not strlen() -- is the authoritative length */
+            /** Authoritative content length: a payload may contain zeros, so not strlen() */
             size_t length = 0;
         } __attribute__((aligned(4))) payload {};
     } __attribute__((aligned(4)));
     const size_t HEAD_SIZE = sizeof(Header);
 
     /* --- limits and timeouts --------------------------------------------------------- */
-    /** Largest payload one message may carry, and the ceiling the broker enforces on
-        head.size so a corrupt size cannot turn into a huge allocation */
+    /** Largest payload one message may carry; the broker also caps head.size on it */
     const size_t MAX_PAYLOAD = 4u << 20;
-    /** Deadline for a fresh connection to register, then the steady-state timeouts of a
-        registered peer, and how long publish() waits for the delivery report */
+    /** Registration deadline; also the steady-state peer timeout and the publish() ack wait */
     const unsigned int REGISTER_TIMEOUT_MS = 3000;
     const unsigned int PEER_TIMEOUT_MS = 1000;
     const unsigned int ACK_TIMEOUT_MS = 3000;
@@ -150,15 +151,12 @@ namespace Scadup {
         Header head;
         char IP[INET_ADDRSTRLEN];
         unsigned short PORT = 0;
-        /** Liveness, shared with every snapshot copy: dispatch() sends after releasing
-            m_lock, so it re-checks this once it holds sockLock -- setOffline() may have
-            closed the fd by then and the OS may have reused the number */
+        /** Liveness, shared with every snapshot copy: dispatch() re-checks it under
+            sockLock, since setOffline() may have closed (and recycled) the fd by then */
         std::shared_ptr<std::atomic<bool>> active;
-        /** Broker-assigned, never reused -- unlike the socket number, which the OS
-            recycles as soon as the connection closes */
+        /** Broker-assigned, never reused -- unlike the socket number, which the OS recycles */
         uint64_t id = 0;
-        /** Serializes every send to (and close of) this peer; shared, because Network is
-            copied by value */
+        /** Serializes every send to (and close of) this peer; shared: Network is copied by value */
         std::shared_ptr<std::mutex> sockLock;
     };
     using RECV_CALLBACK = void(*)(const Message&);
@@ -180,8 +178,10 @@ namespace Scadup {
         int broker();
         void exit();
     private:
-        /** Spawns the per-connection handler thread for a freshly registered peer */
-        void taskAllot(const Network&);
+        /** Spawns the per-connection handler thread for a freshly accepted peer */
+        void taskAllot(const Network&, uint64_t expectedSsid);
+        /** Reads and validates the registration header off the accept loop */
+        void handleRegistration(Network, uint64_t expectedSsid);
         void handlePeer(Network);
         /** Loops on a publisher connection: one recv per message, then fans it out */
         void handlePublisher(Network);
@@ -200,8 +200,12 @@ namespace Scadup {
     private:
         std::mutex m_lock = { };
         Networks m_networks{ };
-        SOCKET m_socket = INVALID_FD;
+        std::atomic<SOCKET> m_socket{ INVALID_FD };
         std::atomic<bool> m_active{ false };
+        std::mutex m_peerMutex;
+        std::vector<std::thread> m_peerThreads;
+        /** Sweeps offline peers; joined on exit() so a restart cannot run two sweepers */
+        std::thread m_checkThread;
         /** Source of Network::id; only ever touched under m_lock */
         uint64_t m_nextId = 1;
     };
@@ -232,23 +236,33 @@ namespace Scadup {
 
     class Subscriber {
     public:
+        Subscriber();
         int setup(const char*, unsigned short = 9999);
         /** Subscribes and blocks until quit()/exit(). dstId != 0 registers an addressable
             id for one-to-one delivery, 0 registers this subscriber's local IP. */
         ssize_t subscribe(uint32_t, RECV_CALLBACK = nullptr, uint64_t dstId = 0);
         uint64_t ssid() const { return m_ssid; }
         uint64_t dstId() const { return m_dstId; }
+        ~Subscriber();
         void quit();
         static void exit();
     private:
-        void keepAlive(SOCKET, bool&);
+        void keepAlive(SOCKET, std::atomic<bool>&);
     private:
-        static bool m_exit;
-        /** fd of the current subscription: the static exit() must wake the subscribe
-            loop blocked in recv() */
-        static SOCKET s_socket;
+        /** Process-wide stop flag from the static exit(); m_exit below lets several
+            Subscriber objects coexist in one process. */
+        static std::atomic<bool> s_exit;
+        std::atomic<bool> m_exit{ false };
+        /** Serializes quit(): caller and subscribe() loop both close, so the fd closes once */
+        std::mutex m_quitMutex;
+        /** True while subscribe() uses the socket: an external quit() only wakes recv(),
+            the subscribe loop does the close */
+        std::atomic<bool> m_isSubscribed{ false };
+        std::thread::id m_subThread;
+        /** One callback pool per subscriber, so one quit() never kills another's callbacks */
+        std::unique_ptr<::threadpool> m_pool;
         uint64_t m_ssid = 0;
         uint64_t m_dstId = 0;
-        SOCKET m_socket = INVALID_FD;
+        std::atomic<SOCKET> m_socket{ INVALID_FD };
     };
 }
