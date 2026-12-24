@@ -27,12 +27,6 @@ if("${ANDROID}" EQUAL "1")
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/../../../../jniLibs/${ANDROID_ABI})
 else()
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/../target/lib)
-    if (WIN32)
-        # On Windows the DLL is a runtime artifact, so it ignores
-        # CMAKE_LIBRARY_OUTPUT_DIRECTORY and would stay in the build tree.
-        # Publish it next to the import library, like the .so is on POSIX.
-        set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
-    endif()
     add_definitions(-DFULLY_COMPILE)
     include_directories(..)
 endif()
@@ -69,3 +63,27 @@ add_custom_command(TARGET ${PROJECT_NAME}
     "${PROJECT_SOURCE_DIR}/common/EndToEnd.h"
     "${PROJECT_SOURCE_DIR}/../target/include/endtoend.h"
 )
+
+if (WIN32)
+    # On Windows the DLL is a runtime artifact and the import library an
+    # archive one, so neither follows CMAKE_LIBRARY_OUTPUT_DIRECTORY and both
+    # stay in the build tree. Publish the DLL into target/lib afterwards,
+    # where a consumer expects it.
+    add_custom_command(TARGET ${PROJECT_NAME}
+        POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E
+        make_directory
+        "${PROJECT_SOURCE_DIR}/../target/lib"
+        COMMAND ${CMAKE_COMMAND} -E
+        copy_if_different
+        "$<TARGET_FILE:${TARGET}>"
+        "${PROJECT_SOURCE_DIR}/../target/lib/scadup.dll"
+        # The import library is written by the linker next to the DLL; show
+        # where it ended up, the linker is picky about its path.
+        COMMAND ${CMAKE_COMMAND} -E
+        echo "scadup output directory:"
+        COMMAND cmd /c dir /b "$<TARGET_FILE_DIR:${TARGET}>"
+        COMMAND ${CMAKE_COMMAND} -E
+        echo "scadup import library: $<TARGET_LINKER_FILE:${TARGET}>"
+    )
+endif()

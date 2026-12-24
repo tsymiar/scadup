@@ -14,6 +14,11 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
+// The Windows SDK defines min/max as macros, which breaks
+// numeric_limits<>::max() and std::min/std::max
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <Ws2tcpip.h>
 #include <Windows.h>
 #ifndef _SOCKLEN_T_DEFINED

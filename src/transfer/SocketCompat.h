@@ -2,6 +2,16 @@
 
 #ifdef _WIN32
 
+#ifndef _WIN32_WINNT
+// WSAPoll() and struct pollfd need Vista or newer
+#define _WIN32_WINNT 0x0600
+#endif
+
+// The Windows SDK defines min/max as macros, which breaks std::min/std::max
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -26,13 +36,19 @@ using SocketHandle = SOCKET;
 #ifdef _MSC_VER
 typedef SSIZE_T ssize_t;
 #else
-typedef int ssize_t;
+// MinGW already provides ssize_t (long on Win64); redefining it would clash
+#include <sys/types.h>
 #endif
+#ifndef _SOCKLEN_T_DEFINED
 typedef int socklen_t;
+#endif
 
 #define SHUT_RDWR SD_BOTH
 #define MSG_NOSIGNAL 0
+// ws2ipdef.h already defines it; redefining it is a warning
+#ifndef IFF_UP
 #define IFF_UP 1
+#endif
 #ifndef NI_MAXHOST
 #define NI_MAXHOST 1025
 #endif
@@ -41,7 +57,8 @@ typedef int socklen_t;
 #define F_SETFL 1
 #define O_NONBLOCK 1
 
-#define pollfd WSAPOLLFD
+// winsock2.h provides struct pollfd (Vista+) with the POSIX layout, so only the
+// call itself has to be mapped
 #define poll(fds, nfds, timeout) \
     WSAPoll(reinterpret_cast<WSAPOLLFD*>(fds), static_cast<ULONG>(nfds), static_cast<INT>(timeout))
 
@@ -96,6 +113,41 @@ static inline const char* scadup_errorText(int err)
 static inline const char* scadup_lastErrorText()
 {
     return scadup_socketErrorText(WSAGetLastError());
+}
+
+/** Text of the last errno; the file helpers use it, the socket layer does not */
+static inline const char* scadup_errnoText()
+{
+    return strerror(errno);
+}
+
+/** POSIX passes the option value as a void pointer, Winsock wants a char pointer */
+static inline int scadup_setsockopt(SocketHandle sock, int level, int optname,
+                                     const void* optval, socklen_t optlen)
+{
+    return ::setsockopt(sock, level, optname, static_cast<const char*>(optval),
+        static_cast<int>(optlen));
+}
+
+static inline int scadup_getsockopt(SocketHandle sock, int level, int optname,
+                                     void* optval, socklen_t* optlen)
+{
+    return ::getsockopt(sock, level, optname, static_cast<char*>(optval), optlen);
+}
+
+/** The send and receive timeouts are a timeval on POSIX and a millisecond count here */
+static inline int scadup_setRecvTimeout(SocketHandle sock, int timeoutMs)
+{
+    DWORD tv = static_cast<DWORD>(timeoutMs);
+    return ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO,
+        reinterpret_cast<const char*>(&tv), sizeof(tv));
+}
+
+static inline int scadup_setSendTimeout(SocketHandle sock, int timeoutMs)
+{
+    DWORD tv = static_cast<DWORD>(timeoutMs);
+    return ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
+        reinterpret_cast<const char*>(&tv), sizeof(tv));
 }
 
 #undef EINTR
@@ -261,6 +313,41 @@ static inline const char* scadup_errorText(int err)
 static inline const char* scadup_lastErrorText()
 {
     return strerror(errno);
+}
+
+/** Text of the last errno; the file helpers use it, the socket layer does not */
+static inline const char* scadup_errnoText()
+{
+    return strerror(errno);
+}
+
+static inline int scadup_setsockopt(SocketHandle sock, int level, int optname,
+                                     const void* optval, socklen_t optlen)
+{
+    return ::setsockopt(sock, level, optname, optval, optlen);
+}
+
+static inline int scadup_getsockopt(SocketHandle sock, int level, int optname,
+                                     void* optval, socklen_t* optlen)
+{
+    return ::getsockopt(sock, level, optname, optval, optlen);
+}
+
+/** The send and receive timeouts are a timeval on POSIX and a millisecond count on Windows */
+static inline int scadup_setRecvTimeout(SocketHandle sock, int timeoutMs)
+{
+    struct timeval tv;
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    return ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+static inline int scadup_setSendTimeout(SocketHandle sock, int timeoutMs)
+{
+    struct timeval tv;
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    return ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 static inline void scadup_close(SocketHandle sock)

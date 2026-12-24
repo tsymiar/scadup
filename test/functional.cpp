@@ -698,9 +698,8 @@ static void testMacProtocol()
         struct sockaddr_in addr = loopbackAddr(0);
         if (sockValid(macUdp)
             && ::bind(macUdp, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
-            struct timeval tv = { 0, 500000 };
-            setsockopt(macUdp, SOL_SOCKET, SO_RCVTIMEO,
-                reinterpret_cast<const char*>(&tv), sizeof(tv));
+            // The timeout is a timeval on POSIX and a millisecond count on Windows
+            scadup_setRecvTimeout(macUdp, 500);
             const unsigned short beaconPort = pickFreePort();
             EndToEnd beacon;
             beacon.setDiscoveryEnabled(true);
@@ -728,7 +727,7 @@ static void testMacProtocol()
                 const std::string expected = "FTF-DISCOVER 1 " + std::to_string(beaconPort) + "\n";
                 bool sawReply = false;
                 for (int i = 0; i < 10 && !sawReply; ++i) {
-                    ssize_t n = ::recvfrom(macUdp, reply, sizeof(reply) - 1, 0, nullptr, nullptr);
+                    ssize_t n = ::recvfrom(macUdp, reply, (int)sizeof(reply) - 1, 0, nullptr, nullptr);
                     if (n > 0) {
                         reply[n] = '\0';
                         if (std::string(reply) == expected) sawReply = true;

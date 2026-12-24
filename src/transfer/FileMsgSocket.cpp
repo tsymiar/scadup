@@ -11,6 +11,7 @@
 
 #ifndef _WIN32
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -159,9 +160,9 @@ static int sendAll(SocketHandle sock, const void* buf, size_t len)
     size_t total = 0;
     while (total < len) {
 #ifdef MSG_NOSIGNAL
-        ssize_t ret = send(sock, (const char*)buf + total, len - total, MSG_NOSIGNAL);
+        ssize_t ret = send(sock, (const char*)buf + total, static_cast<int>(len - total), MSG_NOSIGNAL);
 #else
-        ssize_t ret = send(sock, (const char*)buf + total, len - total, 0);
+        ssize_t ret = send(sock, (const char*)buf + total, static_cast<int>(len - total), 0);
 #endif
         if (ret < 0) {
             if (scadup_lastError() == EINTR) {
@@ -216,7 +217,7 @@ static int recvAll(SocketHandle sock, void* buf, size_t len, int timeoutMs,
         // Read the data before checking for a disconnect, so POLLIN|POLLHUP together does
         // not drop data
         if (pfd.revents & POLLIN) {
-            ssize_t ret = recv(sock, (char*)buf + total, len - total, 0);
+            ssize_t ret = recv(sock, (char*)buf + total, static_cast<int>(len - total), 0);
             if (ret == 0) {
                 return 0;  // EOF, the peer closed normally
             }
@@ -392,27 +393,24 @@ static SocketHandle createStreamSocket()
         return SCADUP_INVALID_SOCKET;
     }
     int opt = 1;
-    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+    scadup_setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 #ifdef SO_NOSIGPIPE
-    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
+    scadup_setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
 #endif
     return sock;
 }
 
-int FileMsgSocket::createServerSocket(unsigned short port)
+SocketHandle FileMsgSocket::createServerSocket(unsigned short port)
 {
     SocketHandle sock = createStreamSocket();
     if (sock == SCADUP_INVALID_SOCKET)
         return SCADUP_INVALID_SOCKET;
 
     int opt = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    scadup_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     // accept() needs a bound too: shutdown() does not always wake a blocked accept.
     // On timeout continue, on shutdown exit, so join() cannot hang
-    struct timeval acceptTv;
-    acceptTv.tv_sec = 1;
-    acceptTv.tv_usec = 0;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &acceptTv, sizeof(acceptTv));
+    scadup_setRecvTimeout(sock, 1000);
 
     struct sockaddr_in addr = makeSockAddr(port);
     addr.sin_addr.s_addr = INADDR_ANY;
@@ -433,7 +431,7 @@ int FileMsgSocket::createServerSocket(unsigned short port)
     return sock;
 }
 
-int FileMsgSocket::createClientSocket(const std::string& ip, unsigned short port)
+SocketHandle FileMsgSocket::createClientSocket(const std::string& ip, unsigned short port)
 {
     // No "connecting to ..." here: the only caller, connectToServer(), already logged it
     SocketHandle sock = createStreamSocket();
@@ -442,21 +440,15 @@ int FileMsgSocket::createClientSocket(const std::string& ip, unsigned short port
 
     // Keepalive to detect broken connections early
     int opt = 1;
-    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
+    scadup_setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
 
     // Send timeout: send() returns EAGAIN instead of blocking forever when the peer
     // never reads
-    struct timeval sndTv;
-    sndTv.tv_sec  = SEND_TIMEOUT_SEC;
-    sndTv.tv_usec = 0;
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv));
+    scadup_setSendTimeout(sock, SEND_TIMEOUT_SEC * 1000);
 
     // Receive timeout as a fallback (waiting for CMD_RESPONSE): the recv after poll
     // says readable can still block
-    struct timeval rcvTv;
-    rcvTv.tv_sec  = RECV_RESP_TIMEOUT_MS / 1000;
-    rcvTv.tv_usec = (RECV_RESP_TIMEOUT_MS % 1000) * 1000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, sizeof(rcvTv));
+    scadup_setRecvTimeout(sock, RECV_RESP_TIMEOUT_MS);
 
     struct sockaddr_in addr = makeSockAddr(port);
 
@@ -513,7 +505,7 @@ int FileMsgSocket::createClientSocket(const std::string& ip, unsigned short port
         }
         int sockErr = 0;
         socklen_t soLen = sizeof(sockErr);
-        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &sockErr, &soLen) < 0 || sockErr != 0) {
+        if (scadup_getsockopt(sock, SOL_SOCKET, SO_ERROR, &sockErr, &soLen) < 0 || sockErr != 0) {
             LOGE("connect() failed: SO_ERROR=%d/%s", sockErr, sockErr ? scadup_errorText(sockErr) : "getsockopt error");
             scadup_close(sock);
             return SCADUP_INVALID_SOCKET;
@@ -715,12 +707,14 @@ bool FileMsgSocket::bindSocketToInterface(SocketHandle sock) const
 #if defined(SO_BINDTODEVICE)
     // On Android this usually needs root; on failure it falls back to binding the
     // source address
-    if (setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE,
+    if (scadup_setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE,
         iface.c_str(), (socklen_t)iface.size()) != 0) {
         LOGW("bindSocket: SO_BINDTODEVICE(%s) failed: %s", iface.c_str(), scadup_lastErrorText());
         return false;
     }
 #else
+    // Windows has no SO_BINDTODEVICE: the interface is picked by index
+    (void)sock;
     unsigned int idx = if_nametoindex(iface.c_str());
     if (idx == 0) {
         LOGW("bindSocket: interface '%s' not found", iface.c_str());
@@ -770,7 +764,7 @@ int FileMsgSocket::startBroadcast()
         return -1;
     }
     int opt = 1;
-    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
+    scadup_setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
 
     // With a fixed interface: bind the device if possible, then add a source address
     // bind as a fallback
@@ -900,16 +894,13 @@ int FileMsgSocket::startDiscovery()
         return -1;
     }
     int opt = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    scadup_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 #ifdef SO_REUSEPORT
-    setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    scadup_setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
 #endif
     // Wake up on a timeout as well: even if scadup_close() cannot wake recvfrom, the
     // stop flag is still seen
-    struct timeval rcvTimeout {};
-    rcvTimeout.tv_sec = 0;
-    rcvTimeout.tv_usec = 500 * 1000;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, sizeof(rcvTimeout));
+    scadup_setRecvTimeout(sock, 500);
     bindSocketToInterface(sock);
 
     struct sockaddr_in addr = makeSockAddr(DISCOVERY_PORT);
@@ -1228,21 +1219,15 @@ void FileMsgSocket::fileServerProcess()
 
         // Disable Nagle so small responses such as this go out immediately
         int opt = 1;
-        setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+        scadup_setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 #ifdef SO_NOSIGPIPE
-        setsockopt(clientSock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
+        scadup_setsockopt(clientSock, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
 #endif
         // Same here: give the connected socket a send timeout too
-        struct timeval sndTv;
-        sndTv.tv_sec  = SEND_TIMEOUT_SEC;
-        sndTv.tv_usec = 0;
-        setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv));
+        scadup_setSendTimeout(clientSock, SEND_TIMEOUT_SEC * 1000);
         // Receive timeout as a fallback: the recv after poll says readable can still
         // block; on stop the fd is already shut down
-        struct timeval rcvTv;
-        rcvTv.tv_sec  = 2;
-        rcvTv.tv_usec = 0;
-        setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, sizeof(rcvTv));
+        scadup_setRecvTimeout(clientSock, 2000);
 
         std::lock_guard<std::mutex> lock(m_clientThreadMutex);
         // Reap finished tasks first, otherwise a long run piles up thread objects here
@@ -1642,7 +1627,7 @@ void FileMsgSocket::clientHandler(SocketHandle sock, const std::string& clientIp
                 break;
             }
             if (remove(partial.c_str()) != 0) {
-                LOGE("%s remove(%s) failed: %s", statusPrefix.c_str(), partial.c_str(), scadup_lastErrorText());
+                LOGE("%s remove(%s) failed: %s", statusPrefix.c_str(), partial.c_str(), scadup_errnoText());
                 if (m_progressCallback) {
                     m_progressCallback(0, 0, statusPrefix + "Partial delete failed: " + safeName,
                         FILE_EVT_NONE);
@@ -1906,7 +1891,7 @@ int FileMsgSocket::postLocalFile(const std::string& filePath)
         // is the fallback
         int soErr = 0;
         socklen_t soLen = sizeof(soErr);
-        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr != 0) {
+        if (scadup_getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr != 0) {
             LOGE("postLocalFile: socket broken SO_ERROR=%d/%s, disconnecting",
                 soErr, scadup_errorText(soErr));
             m_connected.store(false);
@@ -1916,7 +1901,7 @@ int FileMsgSocket::postLocalFile(const std::string& filePath)
 
     struct stat st {};
     if (stat(filePath.c_str(), &st) != 0) {
-        LOGE("stat(%s) failed (%s)", filePath.c_str(), scadup_lastErrorText());
+        LOGE("stat(%s) failed (%s)", filePath.c_str(), scadup_errnoText());
         return -2;
     }
     if (!S_ISREG(st.st_mode)) {
