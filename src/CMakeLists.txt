@@ -8,44 +8,45 @@ if (NOT WIN32)
         set(EXTERN pthread)
     endif()
 else()
-    set(EXTERN WS2_32)
+    set(EXTERN ws2_32 iphlpapi)
     # MSVC rejects inet_ntoa()/localtime() as deprecated without these
     add_definitions(-D_CRT_SECURE_NO_WARNINGS -D_WINSOCK_DEPRECATED_NO_WARNINGS)
 endif()
 if (NOT WIN32)
-    set(CMAKE_CXX_FLAGS_DEBUG "$ENV{CXXFLAGS} -O0 -Wall")
+    set(CMAKE_CXX_FLAGS_DEBUG "$ENV{CXXFLAGS} -O0")
 endif()
 # Spelled per generator: MSVC gets /std:c++11, GCC/Clang gets -std=c++11
 set(CMAKE_CXX_STANDARD 11)
 if (NOT WIN32)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-deprecated -Wno-format")
+    # Format strings are checked via the printf attribute in logging.h; enable
+    # warnings on every build (not just Debug) so mismatches fail visibly.
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wformat=2")
 endif()
 
 if("${ANDROID}" EQUAL "1")
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/../../../../jniLibs/${ANDROID_ABI})
 else()
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/../target/lib)
+    if (WIN32)
+        # On Windows the DLL is a runtime artifact, so it ignores
+        # CMAKE_LIBRARY_OUTPUT_DIRECTORY and would stay in the build tree.
+        # Publish it next to the import library, like the .so is on POSIX.
+        set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
+    endif()
     add_definitions(-DFULLY_COMPILE)
     include_directories(..)
 endif()
 
 include_directories(.)
-file(GLOB SRC_FILE_LIST "./**/*[^test]*.*[^.txt]*")
+file(GLOB_RECURSE SRC_FILE_LIST
+    "${CMAKE_CURRENT_SOURCE_DIR}/*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 project(${TARGET} C CXX)
 add_library(${TARGET} SHARED ${SRC_FILE_LIST})
 
 if("${ANDROID}" EQUAL "1")
     target_link_libraries(${TARGET} log android)
-else()
-    file(GLOB TEST_FILE "*test*.*")
-    if(EXISTS ${TEST_FILE})
-        if(WIN32)
-            set(PROC ${TARGET}_test)
-        else()
-            set(PROC ${TARGET}.exe)
-        endif()
-        add_executable(${PROC} ${SRC_FILE_LIST} ${TEST_FILE})
-    endif()
 endif()
 
 target_link_libraries(${TARGET} ${EXTERN})
@@ -63,4 +64,8 @@ add_custom_command(TARGET ${PROJECT_NAME}
     copy_if_different
     "${PROJECT_SOURCE_DIR}/utils/FileUtils.h"
     "${PROJECT_SOURCE_DIR}/../target/include/fileutil.h"
+    COMMAND ${CMAKE_COMMAND} -E
+    copy_if_different
+    "${PROJECT_SOURCE_DIR}/common/EndToEnd.h"
+    "${PROJECT_SOURCE_DIR}/../target/include/endtoend.h"
 )
