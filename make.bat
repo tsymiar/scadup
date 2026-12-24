@@ -24,5 +24,12 @@ REM Smoke test: one publish() must reach one live subscriber
 powershell -ExecutionPolicy Bypass -File ci\smoke-test.ps1
 if errorlevel 1 exit /b 1
 
-echo Smoke test passed.
+REM Functional tests: C++ API integration (Pub/Sub, unicast, E2E transfer, restart)
+pushd build
+ctest -C Release --output-on-failure -R functional
+set TEST_RC=%errorlevel%
+popd
+if not "%TEST_RC%"=="0" exit /b %TEST_RC%
+
+echo Smoke and functional tests passed.
 endlocal

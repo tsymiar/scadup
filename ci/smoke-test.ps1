@@ -1,10 +1,9 @@
-# End-to-end smoke test on Windows: broker + subscriber + publisher round trip.
+# Smoke test on Windows: Pub/Sub round trip + brokerless e2e file push.
 # Called by make.bat after a build, and directly by CI.
 #
 # Usage: ci\smoke-test.ps1 [-BinDir <dir holding scadup.exe>]
-# Exits 0 when one publish() reaches one live subscriber: the broker counts a
-# subscriber as reached only after the write to its socket succeeded, so the
-# publisher's own report is a reliable end-to-end signal.
+# Exits 0 when one publish() reaches one live subscriber and a brokerless file
+# push is saved byte-for-byte on the e2e server.
 param(
     [string]$BinDir = ""
 )
@@ -44,10 +43,15 @@ Set-Content -Path (Join-Path $work "scadup.cfg") -Value "IP=127.0.0.1`nPORT=$por
 
 $topic = "1234"   # parsed as hex by the tool: 0x1234
 $payload = "smoke-test"
+$e2ePort = Get-Random -Minimum 40000 -Maximum 60000
+$e2eFile = "e2e-file.txt"
+$e2eData = "e2e-file-data-" + [System.Guid]::NewGuid().ToString("N")
 
+$e2eServer = $null
 function Stop-Leftovers {
     Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
     Stop-Process -Id $subscriber.Id -Force -ErrorAction SilentlyContinue
+    if ($e2eServer) { Stop-Process -Id $e2eServer.Id -Force -ErrorAction SilentlyContinue }
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
@@ -103,6 +107,42 @@ if (-not $publisher.WaitForExit(30000)) {
     exit 1
 }
 
+# Brokerless E2E: start a server, then push a file directly to it.
+$e2eServer = Start-Process -FilePath $exe -ArgumentList "4", "server", $e2ePort `
+    -WorkingDirectory $work -PassThru -WindowStyle Hidden `
+    -RedirectStandardOutput "$work\e2e-server.log" -RedirectStandardError "$work\e2e-server.err"
+$e2eReady = $false
+for ($i = 0; $i -lt 50; $i++) {
+    if ($e2eServer.HasExited) { break }
+    $probe = New-Object System.Net.Sockets.TcpClient
+    try {
+        $probe.Connect("127.0.0.1", $e2ePort)
+        $e2eReady = $true
+    } catch {
+        # not listening yet
+    } finally {
+        $probe.Close()
+    }
+    if ($e2eReady) { break }
+    Start-Sleep -Milliseconds 100
+}
+if (-not $e2eReady) {
+    Write-Host "smoke: FAILED, e2e server did not start on port ${e2ePort}:"
+    Get-Content "$work\e2e-server.log" -Raw -ErrorAction SilentlyContinue | Write-Host
+    Stop-Leftovers
+    exit 1
+}
+Set-Content -Path (Join-Path $work $e2eFile) -Value $e2eData -NoNewline
+$push = Start-Process -FilePath $exe -ArgumentList "5", "127.0.0.1:$e2ePort", "push", $e2eFile `
+    -WorkingDirectory $work -PassThru -WindowStyle Hidden `
+    -RedirectStandardOutput "$work\push.log" -RedirectStandardError "$work\push.err"
+if (-not $push.WaitForExit(30000)) {
+    Write-Host "smoke: FAILED, e2e push did not exit"
+    Stop-Leftovers
+    exit 1
+}
+Stop-Process -Id $e2eServer.Id -Force -ErrorAction SilentlyContinue
+
 # Stop the broker only: the subscriber then sees the connection end and exits
 # on its own, flushing its log; TerminateProcess would cut it short.
 Stop-Process -Id $broker.Id -Force -ErrorAction SilentlyContinue
@@ -115,9 +155,12 @@ if (-not $subscriber.HasExited) {
 # Read the logs only now: the subscriber flushes its stdio when it exits.
 $out = Get-Content "$work\publisher.log" -Raw -ErrorAction SilentlyContinue
 $subOut = Get-Content "$work\subscriber.log" -Raw -ErrorAction SilentlyContinue
+$pushOut = Get-Content "$work\push.log" -Raw -ErrorAction SilentlyContinue
 Write-Host $out
 Write-Host "--- subscriber log ---"
 Write-Host $subOut
+Write-Host "--- e2e push log ---"
+Write-Host $pushOut
 
 $status = 0
 if ($out -notmatch "delivered to 1 subscriber") {
@@ -128,11 +171,20 @@ if ($subOut -notmatch $payload) {
     Write-Host "smoke: FAILED, subscriber never logged the payload"
     $status = 1
 }
+if ($pushOut -notmatch "e2e event=4") {
+    Write-Host "smoke: FAILED, no e2e completion event from the push sender"
+    $status = 1
+}
+$saved = Join-Path $work "e2e-file-1.txt"
+if (-not (Test-Path $saved) -or (Get-Content $saved -Raw) -ne $e2eData) {
+    Write-Host "smoke: FAILED, e2e server did not save the pushed file"
+    $status = 1
+}
 if ($status -ne 0) {
     Write-Host "--- broker log ---"
     Get-Content "$work\broker.log" -Raw -ErrorAction SilentlyContinue | Write-Host
 }
 
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
-if ($status -eq 0) { Write-Host "smoke: OK (topic 0x$topic, delivered to 1 subscriber)" }
+if ($status -eq 0) { Write-Host "smoke: OK (Pub/Sub delivered; brokerless e2e file push)" }
 exit $status
