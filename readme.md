@@ -123,25 +123,27 @@ server.setup(8800);
 // Sender side: connect and push a file.
 Scadup::EndToEnd client;
 client.setup("192.168.1.100", 8800);
-client.sendFile("archive.zip");
+client.postLocalFile("archive.zip");
 printEvents(client);
 client.quit();
 ```
 
-`EndToEnd::startDiscovery()` listens for `FTF-DISCOVER` beacons over UDP, and
-`EndToEnd::discoveredPeers()` returns a snapshot of the peers seen so far; file data
-itself travels over TCP. `EndToEnd::cancel()` stops an active transfer at the next
-chunk boundary, and `EndToEnd::deleteFile()` asks the peer to remove a partial file.
-The API deliberately has no pull operation: the client only pushes files to a
-listening server.
+`startDiscovery()` listens for `FTF-DISCOVER` beacons over UDP, `discoveredPeers()`
+returns a snapshot of them, and `setDiscoveryCallback()` delivers each as `(ip, port)`;
+file data travels over TCP. `cancelTransfer()` stops at the next chunk boundary,
+`deletePartialFile()` removes a partial file on the peer, `interrupt()` shuts down
+without joining (safe on a UI thread), and `transferCurrent()` / `transferTotal()`
+report progress.
 
-The 64-byte FTF header keeps the event code at byte 39 (`reserved[0]`); bytes 44–47
-are the Mac/Transfer `crc32` field and stay zero, which Mac treats as "skip CRC".
-`CMD_RESPONSE`, `CMD_DATA` and `CMD_COMPLETE` tolerate omitted `fileSize`/`transSize`
-(0) from Mac peers while still rejecting contradictory non-zero values. Repeated file
-names are disambiguated on the receiver with `-1`, `-2` and so on before the extension.
-`test/functional.cpp` verifies both transfer directions and the discovery beacon format
-against an independent big-endian encoder matching the Mac wire layout.
+`postLocalFile()` pushes; `requestFile(ip, port, fileName)` pulls, with
+`setPullPathResolver()` resolving inbox misses against public directories.
+
+The 64-byte FTF header keeps the event code at byte 39 and the Mac/Transfer `crc32`
+field at bytes 40–43 (0 = skip, for legacy peers); every `CMD_DATA` chunk carries an
+IEEE CRC32 verified before writing. `CMD_RESPONSE`, `CMD_DATA` and `CMD_COMPLETE`
+tolerate omitted `fileSize`/`transSize` (0) from Mac peers, and repeated names get
+`-1`, `-2`, ... before the extension. `test/functional.cpp` checks both directions
+and the discovery beacon against an independent big-endian encoder.
 
 ## One-to-one (unicast)
 

@@ -39,6 +39,13 @@ file(GLOB_RECURSE SRC_FILE_LIST
 project(${TARGET} C CXX)
 add_library(${TARGET} SHARED ${SRC_FILE_LIST})
 
+if (WIN32)
+    # POSIX shared libraries export all symbols by default. MSVC exports none
+    # without dllexport or a .def file, so link.exe creates no import library,
+    # both the POST_BUILD copy and the executables linking scadup would fail.
+    set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
+
 if("${ANDROID}" EQUAL "1")
     target_link_libraries(${TARGET} log android)
 endif()
@@ -78,12 +85,11 @@ if (WIN32)
         copy_if_different
         "$<TARGET_FILE:${TARGET}>"
         "${PROJECT_SOURCE_DIR}/../target/lib/scadup.dll"
-        # The import library is written by the linker next to the DLL; show
-        # where it ended up, the linker is picky about its path.
+        # The import library lands next to the DLL, in the same output
+        # directory, so the linker file of the target is the right source.
         COMMAND ${CMAKE_COMMAND} -E
-        echo "scadup output directory:"
-        COMMAND cmd /c dir /b "$<TARGET_FILE_DIR:${TARGET}>"
-        COMMAND ${CMAKE_COMMAND} -E
-        echo "scadup import library: $<TARGET_LINKER_FILE:${TARGET}>"
+        copy_if_different
+        "$<TARGET_LINKER_FILE:${TARGET}>"
+        "${PROJECT_SOURCE_DIR}/../target/lib/scadup.lib"
     )
 endif()

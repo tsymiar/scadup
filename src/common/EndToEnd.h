@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -64,21 +65,28 @@ public:
 
     /** Stop the TCP listener and close accepted sessions. */
     void stopServer();
+    /** Fast, non-blocking shutdown safe on a UI thread; background deletion joins the threads. */
+    void interrupt();
 
     /** Close the client connection. */
     void quit();
 
     /** Push a local file to the connected server. Blocks until done. */
-    int sendFile(const std::string& filePath);
+    int postLocalFile(const std::string& filePath);
+
+    /** Pull a file from a peer; connects to ip:port and blocks until done. */
+    int requestFile(const std::string& ip, uint16_t port, const std::string& fileName);
 
     /** Cancel the active transfer at the next chunk boundary. */
-    void cancel();
+    void cancelTransfer();
 
     /** Ask the peer to delete a partial file left by a cancelled transfer. */
-    int deleteFile(const std::string& fileName);
+    int deletePartialFile(const std::string& fileName);
 
     /** Directory for received files. Empty means the current directory. */
     void setSavePath(const std::string& path);
+    /** Fallback resolver when an inbox file is missing for a pull request. */
+    void setPullPathResolver(std::function<std::string(const std::string&)> resolver);
 
     /** Drain all queued progress/state events since the last call. */
     std::vector<E2E_EventRecord> drainEvents();
@@ -88,18 +96,28 @@ public:
 
     /** Enable LAN beacons emitted while the server runs. */
     void setDiscoveryEnabled(bool enabled);
+    /** Set the UDP discovery endpoint ("" = broadcast, 224.x-239.x = multicast + broadcast
+     *  fallback). Port 0 keeps the current port. */
+    void setDiscoveryEndpoint(const std::string& address, uint16_t port = 8801);
 
     /** Start the UDP beacon listener. Returns E2E_OK when it started. */
     int startDiscovery();
+    /** Optional callback invoked for every discovered beacon (ip, port). */
+    void setDiscoveryCallback(std::function<void(const std::string&, uint16_t)> cb);
 
     /** Snapshot of peers seen since discovery started. */
     std::vector<E2E_DiscoveredPeer> discoveredPeers() const;
 
     /** Stop the UDP beacon listener. */
-    void stopDiscovery();
+    void cancelDiscovery();
 
     bool isConnected() const;
     bool isServerRunning() const;
+    bool isBroadcasting() const;
+    bool isDiscoveryEnabled() const;
+    bool isDiscoveryRunning() const;
+    uint64_t transferCurrent() const;
+    uint64_t transferTotal() const;
     int clientCount() const;
 
     static uint16_t defaultPort();

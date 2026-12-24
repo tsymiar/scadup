@@ -44,6 +44,33 @@ static inline void fillHeader(FileHeader& h, uint16_t cmd) {
     h.cmd = cmd;
 }
 
+// IEEE CRC32 (0xEDB88320), matching zlib; header crc32=0 skips the check.
+static uint32_t calcCrc32(uint32_t state, const char* data, size_t len)
+{
+    static const struct CrcTable {
+        uint32_t v[256];
+        CrcTable()
+        {
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int k = 0; k < 8; ++k) {
+                    c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                }
+                v[i] = c;
+            }
+        }
+    } table;
+
+    uint32_t c = state ^ 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        c = table.v[(c ^ static_cast<uint8_t>(data[i])) & 0xFFu] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void setChunkCrc(FileHeader& h, uint32_t crc) { h.crc32 = crc; }
+static uint32_t getChunkCrc(const FileHeader& h) { return h.crc32; }
+
 // --- Byte order conversion ---
 // The header always travels big endian (network byte order), otherwise devices with a
 // different byte order cannot read it at all
@@ -67,6 +94,7 @@ static void headerToNet(FileHeader& h)
     h.chunkCount   = htonl(h.chunkCount);
     h.currentChunk = htonl(h.currentChunk);
     h.transSize    = hton64(h.transSize);
+    h.crc32 = htonl(h.crc32);
 }
 
 /// The conversion is symmetric: the same function converts network order to host order.
@@ -351,7 +379,7 @@ FileMsgSocket::FileMsgSocket()
 FileMsgSocket::~FileMsgSocket()
 {
     // Stop the discovery listener first (join its thread), then the server, then the client
-    stopDiscovery();
+    cancelDiscovery();
     stopServer();
     disconnect();
     scadup_socketCleanup();
@@ -372,6 +400,16 @@ std::string FileMsgSocket::savePath() const
 void FileMsgSocket::setProgressCallback(ProgressCallback callback)
 {
     m_progressCallback.set(std::move(callback));
+}
+
+void FileMsgSocket::setPullPathResolver(PullPathResolver resolver)
+{
+    m_pullPathResolver.set(std::move(resolver));
+}
+
+void FileMsgSocket::setDiscoveryCallback(DiscoveryCallback cb)
+{
+    m_discoveryCallback.set(std::move(cb));
 }
 
 /** The IPv4 address of a port; the address part is filled in by the caller */
@@ -740,6 +778,31 @@ void FileMsgSocket::setDiscoveryEnabled(bool enabled)
     }
 }
 
+bool FileMsgSocket::isMulticastIPv4(uint32_t addr)
+{
+    const uint32_t host = ntohl(addr);
+    return (host >= 0xE0000000u && host <= 0xEFFFFFFFu);
+}
+
+void FileMsgSocket::setDiscoveryEndpoint(const std::string& address, unsigned short port)
+{
+    uint32_t addr = (uint32_t)INADDR_BROADCAST;
+    if (!address.empty()) {
+        struct in_addr parsed {};
+        if (inet_pton(AF_INET, address.c_str(), &parsed) != 1) {
+            LOGW("setDiscoveryEndpoint: invalid address '%s'", address.c_str());
+            return;
+        }
+        addr = parsed.s_addr;
+    }
+    m_discoveryAddr.store(addr);
+    if (port != 0) {
+        m_discoveryPort.store(port);
+    }
+    LOGI("LAN discovery endpoint set: %s:%u%s", address.empty() ? "255.255.255.255" : address.c_str(),
+        (unsigned)m_discoveryPort.load(), isMulticastIPv4(addr) ? " (multicast)" : "");
+}
+
 int FileMsgSocket::startBroadcast()
 {
     std::lock_guard<std::mutex> lock(m_broadcastMutex);
@@ -765,6 +828,18 @@ int FileMsgSocket::startBroadcast()
     }
     int opt = 1;
     scadup_setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
+    const uint32_t group = m_discoveryAddr.load();
+    if (isMulticastIPv4(group)) {
+        unsigned char ttl = 32;
+        scadup_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+        unsigned char loop = 0;   // do not receive our own multicast beacons
+        scadup_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+        const std::string sip = resolveBindIP();
+        struct in_addr ifAddr {};
+        if (!sip.empty() && inet_pton(AF_INET, sip.c_str(), &ifAddr) == 1) {
+            scadup_setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, &ifAddr, sizeof(ifAddr));
+        }
+    }
 
     // With a fixed interface: bind the device if possible, then add a source address
     // bind as a fallback
@@ -785,8 +860,10 @@ int FileMsgSocket::startBroadcast()
     m_broadcastRunning.store(true);
 
     m_broadcastThread = std::thread(&FileMsgSocket::broadcastLoop, this);
-    LOGI("LAN discovery beacon started: udp/%u, advertising tcp/%u (%s)",
-        (unsigned)DISCOVERY_PORT, (unsigned)m_announcePort,
+    LOGI("LAN discovery beacon started: udp/%u (%s), advertising tcp/%u (%s)",
+        (unsigned)m_discoveryPort.load(),
+        isMulticastIPv4(m_discoveryAddr.load()) ? DISCOVERY_MULTICAST_ADDR : "broadcast",
+        (unsigned)m_announcePort,
         m_announceIp.empty() ? "no local IP" : m_announceIp.c_str());
     return 0;
 }
@@ -818,14 +895,16 @@ void FileMsgSocket::broadcastLoop()
 {
     struct sockaddr_in dest {};
     dest.sin_family = AF_INET;
-    dest.sin_port = htons(DISCOVERY_PORT);
-    dest.sin_addr.s_addr = INADDR_BROADCAST;  // 255.255.255.255
+    dest.sin_port = htons(m_discoveryPort.load());
+    dest.sin_addr.s_addr = m_discoveryAddr.load();
+    // Multicast endpoint keeps a 255.255.255.255 fallback, same as Mac/Transfer
+    const bool alsoBroadcast = isMulticastIPv4(dest.sin_addr.s_addr);
 
     // Subnet broadcast (x.y.z.255): many routers and ROMs drop 255.255.255.255, so
     // send both
     struct sockaddr_in subnet {};
     subnet.sin_family = AF_INET;
-    subnet.sin_port = htons(DISCOVERY_PORT);
+    subnet.sin_port = htons(m_discoveryPort.load());
     bool hasSubnet = false;
     {
         struct in_addr local {};
@@ -853,7 +932,15 @@ void FileMsgSocket::broadcastLoop()
         if (fd == SCADUP_INVALID_SOCKET) break;
         if (sendto(fd, payload.c_str(), payload.size(), 0,
             (struct sockaddr*)&dest, sizeof(dest)) < 0) {
-            LOGD("broadcast sendto(255.255.255.255) failed: %s", scadup_lastErrorText());
+            LOGD("broadcast sendto(primary endpoint) failed: %s", scadup_lastErrorText());
+        }
+        if (alsoBroadcast) {
+            struct sockaddr_in bcast = dest;
+            bcast.sin_addr.s_addr = INADDR_BROADCAST;
+            if (sendto(fd, payload.c_str(), payload.size(), 0,
+                (struct sockaddr*)&bcast, sizeof(bcast)) < 0) {
+                LOGD("broadcast sendto(255.255.255.255) failed: %s", scadup_lastErrorText());
+            }
         }
         if (hasSubnet && sendto(fd, payload.c_str(), payload.size(), 0,
             (struct sockaddr*)&subnet, sizeof(subnet)) < 0) {
@@ -903,23 +990,42 @@ int FileMsgSocket::startDiscovery()
     scadup_setRecvTimeout(sock, 500);
     bindSocketToInterface(sock);
 
-    struct sockaddr_in addr = makeSockAddr(DISCOVERY_PORT);
-    addr.sin_addr.s_addr = INADDR_ANY;
+    const unsigned short udpPort = m_discoveryPort.load();
+    const uint32_t group = m_discoveryAddr.load();
+    const bool multicast = isMulticastIPv4(group);
+    struct sockaddr_in addr = makeSockAddr(udpPort);
+    addr.sin_addr.s_addr = (group == (uint32_t)INADDR_BROADCAST || multicast)
+        ? INADDR_ANY : group;
     if (bind(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         LOGE("startDiscovery: bind() udp/%u failed (%s)",
-            (unsigned)DISCOVERY_PORT, scadup_lastErrorText());
+            (unsigned)udpPort, scadup_lastErrorText());
         scadup_close(sock);
         m_discoveryRunning.store(false);
         return -1;
     }
+    if (multicast) {
+        struct ip_mreq mreq {};
+        mreq.imr_multiaddr.s_addr = group;
+        const std::string ifIp = resolveBindIP();
+        if (ifIp.empty() || inet_pton(AF_INET, ifIp.c_str(), &mreq.imr_interface) != 1) {
+            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        }
+        if (scadup_setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+            LOGE("startDiscovery: IP_ADD_MEMBERSHIP failed (%s)", scadup_lastErrorText());
+            scadup_close(sock);
+            m_discoveryRunning.store(false);
+            return -1;
+        }
+    }
     m_discoverySock.store(sock);
 
     m_discoveryThread = std::thread(&FileMsgSocket::discoveryLoop, this);
-    LOGI("LAN discovery listener started on udp/%u", (unsigned)DISCOVERY_PORT);
+    LOGI("LAN discovery listener started on udp/%u (%s)", (unsigned)udpPort,
+        multicast ? "multicast" : "broadcast");
     return 0;
 }
 
-void FileMsgSocket::stopDiscovery()
+void FileMsgSocket::cancelDiscovery()
 {
     std::lock_guard<std::mutex> lock(m_discoveryLifecycleMutex);
     if (!m_discoveryRunning.exchange(false)) {
@@ -985,13 +1091,13 @@ void FileMsgSocket::discoveryLoop()
             (struct sockaddr*)&from, &fromLen);
         if (n <= 0) {
             if (scadup_lastError() == EINTR || scadup_lastError() == EAGAIN || scadup_lastError() == EWOULDBLOCK) continue;  // timeout tick
-            break;  // the socket was closed (stopDiscovery) or an error occurred
+            break;  // the socket was closed (cancelDiscovery) or an error occurred
         }
         buf[n] = '\0';
 
         // The source IP of the beacon is the most reliable peer address
-        char srcIp[INET_ADDRSTRLEN] = { 0 };
-        inet_ntop(AF_INET, &from.sin_addr, srcIp, sizeof(srcIp));
+        char sip[INET_ADDRSTRLEN] = { 0 };
+        inet_ntop(AF_INET, &from.sin_addr, sip, sizeof(sip));
 
         // Parse "<MAGIC> <version> <tcpPort>", tolerating a trailing newline
         std::string msg(buf);
@@ -1007,13 +1113,13 @@ void FileMsgSocket::discoveryLoop()
         }
         if (version != PROTOCOL_VERSION) continue;  // a different version does not interoperate
         if (port == 0 || port > 65535) continue;
-        if (!selfIp.empty() && selfIp == srcIp) continue;  // our own beacon, not a peer
+        if (!selfIp.empty() && selfIp == sip) continue;  // our own beacon, not a peer
 
         {
             std::lock_guard<std::mutex> peersLock(m_discoveredPeersMutex);
             bool known = false;
             for (auto& peer : m_discoveredPeers) {
-                if (peer.first == srcIp) {
+                if (peer.first == sip) {
                     peer.second = (unsigned short)port;
                     known = true;
                     break;
@@ -1024,8 +1130,11 @@ void FileMsgSocket::discoveryLoop()
                 if (m_discoveredPeers.size() >= kMaxDiscoveredPeers) {
                     m_discoveredPeers.erase(m_discoveredPeers.begin());
                 }
-                m_discoveredPeers.emplace_back(srcIp, (unsigned short)port);
+                m_discoveredPeers.emplace_back(sip, (unsigned short)port);
             }
+        }
+        if (m_discoveryCallback) {
+            m_discoveryCallback(sip, port);
         }
 
         // Answer with a unicast beacon (the peer identifies us by source IP and cannot
@@ -1033,7 +1142,7 @@ void FileMsgSocket::discoveryLoop()
         if (replyPayload.empty() || !m_serverRunning.load() || !m_broadcastRunning.load()) {
             continue;
         }
-        const std::string key = std::string(srcIp) + ":" + std::to_string(port);
+        const std::string key = std::string(sip) + ":" + std::to_string(port);
         const uint64_t nowMs = epochMillis();
         auto it = replyTimes.find(key);
         if (it != replyTimes.end() && nowMs < it->second + 5000) continue;
@@ -1386,12 +1495,53 @@ void FileMsgSocket::clientHandler(SocketHandle sock, const std::string& clientIp
             LOGI("%s FileMsgSocket incoming request: %s (%llu bytes)",
                 statusPrefix.c_str(), safeName.c_str(), (unsigned long long)header.fileSize);
 
-            // Pull is not supported: reject it so a legacy peer does not wait for a push response
+            // --- pull mode: serve a local file back to the requesting peer ---
             if (header.event == FILE_EVT_REQUEST_PULL) {
-                FileHeader reject{};
-                fillHeader(reject, CMD_RESPONSE);
-                sendHeader(sock, reject);
-                session->active.store(false);
+                // safeName has already been stripped of path components; only look in savePath (inbox)
+                std::string filePath = normalizeDir(savePath()) + safeName;
+
+                FileHeader resp{ };
+                fillHeader(resp, CMD_RESPONSE);
+                struct stat st {};
+                bool found = stat(filePath.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+                if (!found) {
+                    // Fallback: ask the caller (e.g. Java public downloads) for a path
+                    std::string resolved = m_pullPathResolver.resolve(safeName);
+                    if (!resolved.empty()) {
+                        struct stat resolvedSt {};
+                        if (stat(resolved.c_str(), &resolvedSt) == 0 && S_ISREG(resolvedSt.st_mode)) {
+                            filePath = resolved;
+                            st = resolvedSt;
+                            found = true;
+                            LOGI("%s pull fallback resolved: %s -> %s",
+                                statusPrefix.c_str(), safeName.c_str(), filePath.c_str());
+                        }
+                    }
+                }
+                if (!found) {
+                    LOGW("%s pull request rejected: %s not found (fd=%lld)",
+                        statusPrefix.c_str(), safeName.c_str(), (long long)sock);
+                    // Reject without RESP_ACCEPT (legacy peers treat fileSize=0 as rejection)
+                    if (sendHeader(sock, resp) < 0) {
+                        LOGE("%s sendHeader(pull reject) failed — closing", statusPrefix.c_str());
+                        session->active.store(false);
+                    }
+                    break;
+                }
+
+                resp.event = RESP_ACCEPT;   // accept: fileSize may be 0 for an empty file
+                resp.fileSize = (uint64_t)st.st_size;
+                if (sendHeader(sock, resp) < 0) {
+                    LOGE("%s sendHeader(pull accept) failed — closing", statusPrefix.c_str());
+                    session->active.store(false);
+                    break;
+                }
+
+                LOGI("%s serving pull request: %s (%llu bytes)", statusPrefix.c_str(),
+                    filePath.c_str(), (unsigned long long)st.st_size);
+                // No cancel flag: this side must not consume the client's own cancel request
+                sendSliceData(sock, filePath, (uint64_t)st.st_size, session->active,
+                    nullptr, 0);
                 break;
             }
 
@@ -1399,6 +1549,8 @@ void FileMsgSocket::clientHandler(SocketHandle sock, const std::string& clientIp
             session->pendingFileName = safeName;
             session->pendingFileSize = header.fileSize;
             session->transSize = 0;
+            m_transferTotal.store(header.fileSize);
+            m_transferCurrent.store(0);
             lastLoggedPct = -1;  // a new file starts counting from 0%
             lastSpeedTime = std::chrono::steady_clock::now();
             lastSpeedBytes = 0;
@@ -1499,7 +1651,31 @@ void FileMsgSocket::clientHandler(SocketHandle sock, const std::string& clientIp
                     session->active.store(false);
                     break;
                 }
+                // Abort and delete the partial file on a CRC mismatch, so corrupted data
+                // is never reported as a successful transfer
+                uint32_t expectCrc = getChunkCrc(header);
+                if (expectCrc != 0) {
+                    uint32_t actualCrc = calcCrc32(0, session->chunkBuf.data(), (size_t)r);
+                    if (actualCrc != expectCrc) {
+                        LOGE("%s chunk %u/%u CRC mismatch (expect=%08x actual=%08x) — aborting",
+                            statusPrefix.c_str(), header.currentChunk, header.chunkCount,
+                            expectCrc, actualCrc);
+                        closeRecvFile(session);
+                        if (!session->currentFilePath.empty()) {
+                            std::remove(session->currentFilePath.c_str());
+                            session->currentFilePath.clear();
+                        }
+                        if (m_progressCallback) {
+                            m_progressCallback(session->transSize, totalSize,
+                                statusPrefix + "Data corrupted (CRC mismatch)",
+                                FILE_EVT_TRANSFER_CANCELLED);
+                        }
+                        session->active.store(false);
+                        break;
+                    }
+                }
                 session->transSize += r;
+                m_transferCurrent.store(session->transSize);
 
                 // Log every 1% step instead of every chunk
                 if (totalSize > 0) {
@@ -1555,6 +1731,8 @@ void FileMsgSocket::clientHandler(SocketHandle sock, const std::string& clientIp
             }
 
             closeRecvFile(session);
+            m_transferCurrent.store(session->transSize);
+            m_transferTotal.store(session->transSize);
 
             if (m_progressCallback) {
                 // Carry the real path after "|": the name has a timestamp suffix, so a path
@@ -1644,7 +1822,7 @@ void FileMsgSocket::clientHandler(SocketHandle sock, const std::string& clientIp
         }
         case CMD_RESPONSE:
             // Server should never receive CMD_RESPONSE — protocol violation
-            LOGW("%s unexpected CMD_RESPONSE (server does not request files)", statusPrefix.c_str());
+            LOGW("%s unexpected CMD_RESPONSE", statusPrefix.c_str());
             break;
         default:
             LOGW("%s unknown command 0x%04x", statusPrefix.c_str(), header.cmd);
@@ -1726,6 +1904,8 @@ int FileMsgSocket::sendSliceData(SocketHandle sock, const std::string& filePath,
     uint32_t chunkCount = (fileSize == 0) ? 1
                         : (uint32_t)((fileSize + chunkSize - 1) / chunkSize);
     uint64_t totalSent = 0;
+    m_transferTotal.store(fileSize);
+    m_transferCurrent.store(0);
     int lastPct = -1;  // deduplicates the progress callback
     auto lastSpeedTime = std::chrono::steady_clock::now();
     uint64_t lastSpeedBytes = 0;
@@ -1739,7 +1919,7 @@ int FileMsgSocket::sendSliceData(SocketHandle sock, const std::string& filePath,
     for (uint32_t i = 0; i < chunkCount && runFlag.load(); ++i) {
         // The cancel takes effect at a chunk boundary: send CMD_CANCEL so the peer stops
         // receiving and records the partial file
-        if (cancelFlag->exchange(false)) {
+        if (cancelFlag && cancelFlag->exchange(false)) {
             cancelled = true;
             break;
         }
@@ -1770,12 +1950,16 @@ int FileMsgSocket::sendSliceData(SocketHandle sock, const std::string& filePath,
             }
         }
 
+        // Every chunk carries its CRC32; 0 means no data (empty file), so no check
+        setChunkCrc(header, bytesRead > 0
+            ? calcCrc32(0, buffer.data(), static_cast<size_t>(bytesRead)) : 0);
+
         // Header and data must leave in the same critical section, otherwise a concurrent
         // command in between is read by the peer as file data
         FileHeader netHeader = toNet(header);
         {
             std::lock_guard<std::mutex> lock(m_sendMutex);
-            if (m_connectionGen.load() != connectionGen) {
+            if (connectionGen != 0 && m_connectionGen.load() != connectionGen) {
                 LOGE("sendAll: connection changed at chunk %u/%u", i, chunkCount);
                 ret = -3;
                 break;
@@ -1789,6 +1973,7 @@ int FileMsgSocket::sendSliceData(SocketHandle sock, const std::string& filePath,
         }
 
         totalSent += (uint64_t)bytesRead;
+        m_transferCurrent.store(totalSent);
 
         // Progress callback (pushed on every 1% change, deduplicated to not flood the
         // message queue) plus a speed log
@@ -1970,5 +2155,227 @@ int FileMsgSocket::postLocalFile(const std::string& filePath)
     }
 
     return sendSliceData(sock, filePath, fileSize, m_connected, cancelFlag, connectionGen);
+}
+
+int FileMsgSocket::requestFile(const std::string& ip, unsigned short port,
+    const std::string& fileName)
+{
+    if (fileName.empty()) {
+        LOGE("requestFile: empty fileName");
+        return -1;
+    }
+    std::lock_guard<std::mutex> transferLock(m_transferMutex);
+    auto cancelFlag = beginTransfer();
+
+    int ret = connectToServer(ip, port);
+    if (ret < 0) return ret;
+    const SocketHandle sock = m_clientSock;
+    const uint64_t connectionGen = m_connectionGen.load();
+
+    // Pull request: FILE_EVT_REQUEST_PULL marks the mode, fileSize=0 carries no data
+    FileHeader header{ };
+    fillHeader(header, CMD_REQUEST);
+    header.event = FILE_EVT_REQUEST_PULL;
+    header.fileNameLen = (uint32_t)fileName.size();
+
+    FileHeader netHeader = toNet(header);
+    {
+        std::lock_guard<std::mutex> lock(m_sendMutex);
+        if (m_connectionGen.load() != connectionGen) return -2;
+        if (sendAll(sock, &netHeader, sizeof(netHeader)) < 0) {
+            LOGE("sendAll(header) failed (%s)", scadup_lastErrorText());
+            return -2;
+        }
+        if (sendAll(sock, fileName.c_str(), fileName.size()) < 0) {
+            LOGE("sendAll(filename) failed (%s)", scadup_lastErrorText());
+            return -3;
+        }
+    }
+
+    FileHeader response{ };
+    if (recvHeader(sock, response) < 0 || response.cmd != CMD_RESPONSE) {
+        LOGE("recvHeader: no response from server");
+        return -4;
+    }
+    // RESP_ACCEPT means accepted (fileSize may be 0 for an empty file);
+    // older peers that do not set the flag use fileSize > 0
+    if (response.event != RESP_ACCEPT && response.fileSize == 0) {
+        LOGE("pull request rejected by server: %s (not found or not a regular file)",
+            fileName.c_str());
+        return -5;
+    }
+
+    if (m_progressCallback) {
+        m_progressCallback(0, response.fileSize, "Pulling: " + fileName, FILE_EVT_RECEIVE_START);
+    }
+    return receivePullData(sock, fileName, response.fileSize, cancelFlag, connectionGen);
+}
+
+// Pull receive loop: mirrors the server's CMD_DATA semantics (order / CRC / write checks)
+int FileMsgSocket::receivePullData(SocketHandle sock, const std::string& fileName,
+    uint64_t fileSize,
+    const std::shared_ptr<std::atomic<bool>>& cancelFlag,
+    uint64_t connectionGen)
+{
+    std::string filePath = uniqueSavePath(savePath(), fileName);
+    std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        LOGE("receivePullData: failed to open file %s", filePath.c_str());
+        return -1;
+    }
+    LOGI("receivePullData: saving to %s", filePath.c_str());
+
+    uint64_t received = 0;
+    m_transferTotal.store(fileSize);
+    m_transferCurrent.store(0);
+    int lastPct = -1;
+    int lastProgressPct = -1;
+    auto lastSpeedTime = std::chrono::steady_clock::now();
+    uint64_t lastSpeedBytes = 0;
+    std::vector<char> buf;
+    bool sawComplete = false;
+
+    while (m_connected.load()) {
+        // Local cancel: stop writing, the caller decides whether to disconnect
+        if (cancelFlag && cancelFlag->exchange(false)) {
+            out.close();
+            if (m_progressCallback) {
+                m_progressCallback(received, fileSize, "Pull cancelled",
+                    FILE_EVT_TRANSFER_CANCELLED);
+            }
+            LOGI("receivePullData: cancelled at %llu/%llu bytes",
+                (unsigned long long)received, (unsigned long long)fileSize);
+            return -8;
+        }
+        if (m_connectionGen.load() != connectionGen) {
+            LOGE("receivePullData: connection changed — aborting");
+            out.close();
+            return -2;
+        }
+
+        FileHeader header{ };
+        int ret = recvAll(sock, &header, sizeof(header), RECV_POLL_TIMEOUT_MS, &m_connected);
+        if (ret <= 0) {
+            LOGW("receivePullData: recv header failed (ret=%d) — aborting", ret);
+            out.close();
+            return -2;
+        }
+        headerToHost(header);
+
+        if (memcmp(header.magic, kProtocolMagic, sizeof(kProtocolMagic)) != 0) {
+            LOGE("receivePullData: invalid magic 0x%08x — aborting", *(uint32_t*)header.magic);
+            out.close();
+            return -3;
+        }
+        if (header.cmd == CMD_COMPLETE) {
+            sawComplete = true;
+            break;
+        }
+        if (header.cmd == CMD_CANCEL) {
+            out.close();
+            if (m_progressCallback) {
+                m_progressCallback(received, fileSize, "Pull cancelled by peer",
+                    FILE_EVT_TRANSFER_CANCELLED);
+            }
+            LOGI("receivePullData: cancelled by peer at %llu/%llu bytes",
+                (unsigned long long)received, (unsigned long long)fileSize);
+            return -8;
+        }
+        if (header.cmd != CMD_DATA) {
+            LOGE("receivePullData: unexpected cmd %u — aborting", header.cmd);
+            out.close();
+            return -3;
+        }
+        // Some Mac/Transfer versions leave fileSize at 0 in DATA headers
+        if (header.chunkSize == 0 || header.chunkSize > MAX_CHUNK_SIZE
+            || header.currentChunk >= header.chunkCount
+            || (header.fileSize != 0 && header.fileSize != fileSize)) {
+            LOGE("receivePullData: invalid chunk meta: chunk %u/%u size=%u fileSize=%llu",
+                header.currentChunk, header.chunkCount, header.chunkSize,
+                (unsigned long long)header.fileSize);
+            out.close();
+            return -4;
+        }
+
+        uint64_t offset = (uint64_t)header.currentChunk * header.chunkSize;
+        if (offset != received) {
+            LOGE("receivePullData: chunk out of order: chunk %u offset=%llu but received %llu",
+                header.currentChunk, (unsigned long long)offset, (unsigned long long)received);
+            out.close();
+            return -5;
+        }
+
+        uint64_t remain = (fileSize > offset) ? (fileSize - offset) : 0;
+        uint32_t dataSize = (remain > header.chunkSize) ? header.chunkSize : (uint32_t)remain;
+        if (dataSize == 0) continue;
+
+        if (buf.size() < dataSize) buf.resize(dataSize);
+        ret = recvAll(sock, buf.data(), dataSize, RECV_POLL_TIMEOUT_MS, &m_connected);
+        if (ret <= 0) {
+            LOGE("receivePullData: recv data failed (ret=%d)", ret);
+            out.close();
+            return -6;
+        }
+        uint32_t expectCrc = getChunkCrc(header);
+        if (expectCrc != 0) {
+            uint32_t actualCrc = calcCrc32(0, buf.data(), (size_t)ret);
+            if (actualCrc != expectCrc) {
+                LOGE("receivePullData: chunk %u/%u CRC mismatch (expect=%08x actual=%08x)",
+                    header.currentChunk, header.chunkCount, expectCrc, actualCrc);
+                out.close();
+                std::remove(filePath.c_str());
+                if (m_progressCallback) {
+                    m_progressCallback(received, fileSize,
+                        "Data corrupted (CRC mismatch)", FILE_EVT_TRANSFER_CANCELLED);
+                }
+                return -10;
+            }
+        }
+        out.write(buf.data(), ret);
+        if (!out.good()) {
+            LOGE("receivePullData: file write failed (disk full?) — aborting");
+            out.close();
+            return -7;
+        }
+        received += (uint64_t)ret;
+        m_transferCurrent.store(received);
+
+        int pct = fileSize > 0 ? (int)(received * 100 / fileSize) : 100;
+        if (m_progressCallback && (pct != lastProgressPct || received == fileSize)) {
+            lastProgressPct = pct;
+            m_progressCallback(received, fileSize, "Pulling: " + fileName, FILE_EVT_NONE);
+        }
+        if (pct != lastPct) {
+            auto now = std::chrono::steady_clock::now();
+            double sec = std::chrono::duration<double>(now - lastSpeedTime).count();
+            double mbps = sec > 0.001
+                ? (double)(received - lastSpeedBytes) / sec / (1024.0 * 1024.0) : 0.0;
+            LOGI("receivePullData: %d%% (%llu/%llu bytes, %.1f MB/s)", pct,
+                (unsigned long long)received, (unsigned long long)fileSize, mbps);
+            lastPct = pct;
+            lastSpeedTime = now;
+            lastSpeedBytes = received;
+        }
+    }
+
+    out.close();
+
+    // A disconnect clears m_connected and ends the loop; never treat a partial as success
+    if (!sawComplete || received != fileSize) {
+        LOGE("receivePullData: incomplete (%llu/%llu bytes, complete=%d) — removing partial %s",
+            (unsigned long long)received, (unsigned long long)fileSize,
+            (int)sawComplete, filePath.c_str());
+        std::remove(filePath.c_str());
+        return -9;
+    }
+
+    if (m_progressCallback) {
+        // "|" carries the real path on disk, so the caller can move it to public downloads
+        m_progressCallback(fileSize, fileSize, "Pull complete!|" + filePath,
+            FILE_EVT_TRANSFER_COMPLETE);
+    }
+    LOGI("receivePullData: complete: %llu bytes -> %s",
+        (unsigned long long)received, filePath.c_str());
+    return 0;
 }
 

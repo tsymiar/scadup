@@ -226,7 +226,7 @@ int main(int argc, char* argv[])
             break;
         }
         state = e2e->setup(ip.c_str(), port);
-        if (state == 0) state = e2e->sendFile(argv[4]);
+        if (state == 0) state = e2e->postLocalFile(argv[4]);
         reportEvents(*e2e);
         e2e->quit();
         break;
@@ -255,7 +255,7 @@ int main(int argc, char* argv[])
                 }
             }
         }
-        e2e->stopDiscovery();
+        e2e->cancelDiscovery();
         break;
     }
     case 7: {
@@ -286,7 +286,7 @@ int main(int argc, char* argv[])
                 << ", peer " << ip << ":" << peerPort << endl;
             state = e2e->setup(ip.c_str(), peerPort);
             if (state == 0) {
-                state = e2e->sendFile(argv[4]);
+                state = e2e->postLocalFile(argv[4]);
                 reportEvents(*e2e);
                 e2e->quit();
             }

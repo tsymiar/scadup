@@ -256,14 +256,25 @@ static void testPubSub()
     CHECK(body == big);
     CHECK(inboxB.size() == 0);
 
-    // Burst on the persistent publisher connection.
+    // Burst on the persistent publisher connection. Callbacks run on a 3-thread
+    // pool per subscriber, so their completion order is not guaranteed: verify
+    // the complete set of messages rather than FIFO order.
+    std::vector<std::string> burstExpected;
     for (int i = 0; i < 20; ++i) {
-        CHECK(pub.publish(TOPIC_A, "burst-" + std::to_string(i)) > 0);
+        const std::string payload = "burst-" + std::to_string(i);
+        burstExpected.push_back(payload);
+        CHECK(pub.publish(TOPIC_A, payload) > 0);
     }
-    for (int i = 0; i < 20; ++i) {
-        CHECK(inboxA.pop(body, topic, 3000));
-        CHECK(body == "burst-" + std::to_string(i));
+    CHECK(inboxA.waitCount(burstExpected.size(), 3000));
+    std::vector<std::string> burstReceived;
+    for (size_t i = 0; i < burstExpected.size(); ++i) {
+        if (!inboxA.pop(body, topic, 3000)) break;
+        CHECK(topic == TOPIC_A);
+        burstReceived.push_back(body);
     }
+    std::sort(burstExpected.begin(), burstExpected.end());
+    std::sort(burstReceived.begin(), burstReceived.end());
+    CHECK(burstReceived == burstExpected);
     CHECK(inboxA.size() == 0);
 
     // Unicast by registered dst id and by broker-assigned ssid.
@@ -359,9 +370,9 @@ static void testEndToEnd()
     CHECK(server.setup(nullptr, port) == E2E_ERR_INVALID_ARG);
 
     EndToEnd client;
-    CHECK(client.sendFile("") == E2E_ERR_INVALID_ARG);
-    CHECK(client.sendFile("missing.bin") == E2E_ERR_NOT_RUNNING);
-    client.cancel();
+    CHECK(client.postLocalFile("") == E2E_ERR_INVALID_ARG);
+    CHECK(client.postLocalFile("missing.bin") == E2E_ERR_NOT_RUNNING);
+    client.cancelTransfer();
     CHECK(client.setup("127.0.0.1", port) == 0);
     CHECK(client.isConnected());
 
@@ -385,7 +396,7 @@ static void testEndToEnd()
     };
     for (size_t i = 0; i < sizeof(transfers) / sizeof(transfers[0]); ++i) {
         client.drainEvents();
-        CHECK(client.sendFile(transfers[i].file) == 0);
+        CHECK(client.postLocalFile(transfers[i].file) == 0);
         std::vector<E2E_EventRecord> events = client.drainEvents();
         CHECK(hasEvent(events, E2E_SEND_START));
         CHECK(hasEvent(events, E2E_TRANSFER_COMPLETE));
@@ -396,9 +407,35 @@ static void testEndToEnd()
         }
     }
 
-    CHECK(client.deleteFile("nonexistent.bin") == 0);
+    CHECK(client.deletePartialFile("nonexistent.bin") == 0);
     client.quit();
     CHECK(!client.isConnected());
+    CHECK(server.transferCurrent() == bigData.size());
+    CHECK(server.transferTotal() == bigData.size());
+
+    // Pull: request a file the server has in its inbox, then verify contents and progress state.
+    {
+        const std::string pullDir = dir + "-pull";
+        CHECK(makeDir(pullDir.c_str()) == 0 || std::ifstream((pullDir + "/.").c_str()).good());
+        EndToEnd puller;
+        puller.setSavePath(pullDir);
+        puller.setDiscoveryEnabled(false);
+        CHECK(puller.requestFile("127.0.0.1", port, "func-small.bin") == E2E_OK);
+        std::vector<E2E_EventRecord> events = puller.drainEvents();
+        CHECK(hasEvent(events, E2E_RECEIVE_START));
+        CHECK(hasEvent(events, E2E_TRANSFER_COMPLETE));
+        CHECK(puller.transferCurrent() == smallData.size());
+        CHECK(puller.transferTotal() == smallData.size());
+        std::string pulled;
+        if (readFile(pullDir + "/func-small.bin", pulled)) {
+            CHECK(pulled == smallData);
+        }
+        // Pulling a missing file is rejected cleanly (RESP_ACCEPT absent)
+        CHECK(puller.requestFile("127.0.0.1", port, "no-such-file.bin") < 0);
+        puller.quit();
+        std::remove((pullDir + "/func-small.bin").c_str());
+        removeDir(pullDir.c_str());
+    }
 
     // Discovery snapshot + idempotent start/stop (UDP 8801 may be occupied on CI).
     EndToEnd disc;
@@ -407,9 +444,9 @@ static void testEndToEnd()
     if (discRc == E2E_OK) {
         CHECK(disc.startDiscovery() == E2E_OK);
         (void)disc.discoveredPeers();
-        disc.stopDiscovery();
+        disc.cancelDiscovery();
     }
-    disc.stopDiscovery();
+    disc.cancelDiscovery();
 
     // Stop and restart the server on the same port; the sender reconnects cleanly.
     server.stopServer();
@@ -417,7 +454,7 @@ static void testEndToEnd()
     CHECK(server.setup(port) == 0);
     EndToEnd client2;
     CHECK(client2.setup("127.0.0.1", port) == 0);
-    CHECK(client2.sendFile("func-small.bin") == 0);
+    CHECK(client2.postLocalFile("func-small.bin") == 0);
     CHECK(waitForFile(dir + "/func-small-2.bin", smallData.size(), 5000));
     client2.quit();
     server.stopServer();
@@ -450,12 +487,13 @@ struct MacWireHeader {
     uint32_t currentChunk;
     uint64_t transSize;
     uint8_t event;
-    uint8_t reserved[24];
+    uint32_t crc32;
+    uint8_t reserved[20];
 };
 #pragma pack(pop)
 static_assert(sizeof(MacWireHeader) == 64, "Mac TransferEngine header must be 64 bytes");
 static_assert(offsetof(MacWireHeader, event) == 39, "Mac event byte must be at 39");
-static_assert(offsetof(MacWireHeader, reserved) + 4 == 44, "Mac crc32 must be at 44");
+static_assert(offsetof(MacWireHeader, crc32) == 40, "Mac crc32 must be at 40");
 
 struct MacFrame {
     uint16_t cmd = 0;
@@ -466,6 +504,7 @@ struct MacFrame {
     uint32_t currentChunk = 0;
     uint64_t transSize = 0;
     uint8_t event = 0;
+    uint32_t crc32 = 0;
 };
 
 static void putBE16(uint8_t* p, uint16_t v)
@@ -509,7 +548,7 @@ static void packMacHeader(uint8_t out[64], const MacFrame& f)
     putBE32(out + 27, f.currentChunk);
     putBE64(out + 31, f.transSize);
     out[39] = f.event;                      // byte 39: event (Mac reserved[0])
-    // bytes 44..47 stay zero: Mac crc32 == 0 means "skip CRC"
+    putBE32(out + 40, f.crc32);             // bytes 40..43: CRC32, 0 = skip
 }
 
 static bool unpackMacHeader(const uint8_t in[64], MacFrame& f)
@@ -525,10 +564,24 @@ static bool unpackMacHeader(const uint8_t in[64], MacFrame& f)
     f.currentChunk = getBE32(in + 27);
     f.transSize = getBE64(in + 31);
     f.event = in[39];
-    for (int i = 44; i < 48; ++i) {
-        if (in[i] != 0) return false;       // Mac CRC must be disabled
+    f.crc32 = getBE32(in + 40);
+    for (int i = 44; i < 64; ++i) {
+        if (in[i] != 0) return false;       // remaining reserved bytes must stay zero
     }
     return true;
+}
+
+/** Independent IEEE CRC32 used to check the wire bytes against the engine's checksum. */
+static uint32_t macCrc32(const std::string& data)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < data.size(); ++i) {
+        c ^= static_cast<uint8_t>(data[i]);
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        }
+    }
+    return c ^ 0xFFFFFFFFu;
 }
 
 /** Moves exactly len bytes with the raw socket calls, without any library help, so
@@ -569,7 +622,7 @@ static void testMacProtocol()
     }
     CHECK(writeFile("mac-out.bin", payload));
 
-    // 1) Mac/Transfer sender -> scadup receiver (64-byte big-endian frames, CRC=0)
+    // 1) Mac/Transfer sender -> scadup receiver (64-byte big-endian frames, per-chunk CRC32)
     const unsigned short port = pickFreePort();
     CHECK(port != 0);
     if (port == 0) return;
@@ -599,15 +652,17 @@ static void testMacProtocol()
             CHECK(parsed.fileSize == payload.size());
 
             for (uint32_t i = 0; i < 2; ++i) {
+                const size_t off = (size_t)i * 262144;
+                const size_t n = std::min<size_t>(262144, payload.size() - off);
+                const std::string chunk = payload.substr(off, n);
                 MacFrame data;
                 data.cmd = 3; data.fileSize = payload.size();
                 data.chunkSize = 262144; data.chunkCount = 2; data.currentChunk = i;
-                data.transSize = (uint64_t)i * 262144;
+                data.transSize = (uint64_t)off;
+                data.crc32 = macCrc32(chunk);
                 packMacHeader(hdr, data);
                 CHECK(rawSendAll(mac, hdr, 64));
-                const size_t off = (size_t)i * 262144;
-                const size_t n = std::min<size_t>(262144, payload.size() - off);
-                CHECK(rawSendAll(mac, payload.data() + off, n));
+                CHECK(rawSendAll(mac, chunk.data(), chunk.size()));
             }
             // Mac may leave COMPLETE counters zero; scadup accepts that.
             MacFrame done;
@@ -623,6 +678,41 @@ static void testMacProtocol()
         }
         std::vector<E2E_EventRecord> events = server.drainEvents();
         CHECK(hasEvent(events, E2E_TRANSFER_COMPLETE));
+
+        // 1b) A corrupted chunk must be rejected and its partial file deleted
+        {
+            uint8_t hdr[64];
+            SOCKET bad = connect("127.0.0.1", port, 3000);
+            CHECK(sockValid(bad));
+            if (sockValid(bad)) {
+                const std::string name = "mac-badcrc.bin";
+                const std::string chunk = payload.substr(0, 262144);
+                MacFrame req;
+                req.cmd = 1; req.fileNameLen = (uint32_t)name.size();
+                req.fileSize = payload.size(); req.chunkSize = 262144; req.chunkCount = 2;
+                packMacHeader(hdr, req);
+                CHECK(rawSendAll(bad, hdr, 64));
+                CHECK(rawSendAll(bad, name.data(), name.size()));
+                uint8_t resp[64];
+                CHECK(rawRecvAll(bad, resp, 64));
+                MacFrame data;
+                data.cmd = 3; data.fileSize = payload.size();
+                data.chunkSize = 262144; data.chunkCount = 2; data.currentChunk = 0;
+                data.crc32 = macCrc32(chunk) ^ 1u;
+                packMacHeader(hdr, data);
+                CHECK(rawSendAll(bad, hdr, 64));
+                CHECK(rawSendAll(bad, chunk.data(), chunk.size()));
+                Close(bad);
+            }
+            bool sawCancel = false;
+            for (int i = 0; i < 50 && !sawCancel; ++i) {
+                if (hasEvent(server.drainEvents(), E2E_TRANSFER_CANCELLED)) sawCancel = true;
+                else Wait(50);
+            }
+            CHECK(sawCancel);
+            std::ifstream badFile((dir + "/mac-badcrc.bin").c_str());
+            CHECK(!badFile.good());
+        }
         server.stopServer();
     }
 
@@ -669,6 +759,9 @@ static void testMacProtocol()
                     size_t old = received.size();
                     received.resize(old + n);
                     if (!rawRecvAll(fd, &received[old], n)) break;
+                    if (data.crc32 != 0) {
+                        CHECK(data.crc32 == macCrc32(received.substr(old, n)));
+                    }
                 }
                 if (rawRecvAll(fd, hdr, 64)) {
                     MacFrame done;
@@ -682,7 +775,7 @@ static void testMacProtocol()
             EndToEnd client;
             client.setDiscoveryEnabled(false);
             CHECK(client.setup("127.0.0.1", macPort) == 0);
-            CHECK(client.sendFile("mac-out.bin") == 0);
+            CHECK(client.postLocalFile("mac-out.bin") == 0);
             macPeer.join();
             CHECK(received == payload);
         }
@@ -738,7 +831,7 @@ static void testMacProtocol()
             } else {
                 CHECK(discRc == E2E_OK || discRc == E2E_ERR_SETUP);
             }
-            beacon.stopDiscovery();
+            beacon.cancelDiscovery();
         }
         Close(macUdp);
     }

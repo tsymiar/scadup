@@ -1,5 +1,9 @@
-# scadup CI -- build the library and the tool on every supported platform.
-# make.sh / make.bat end with the smoke test, so it runs on all three.
+# scadup CI -- build the library and the tool, then run the smoke test and the
+# functional (verification) suite on every supported platform.
+#
+# The phases are separate steps on purpose: a failing phase then names itself
+# in the CI report instead of hiding behind one build step.
+# make.sh / make.bat run the same phases locally.
 name: CMake on multiple platforms
 
 on:
@@ -7,11 +11,20 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
+
+# The commit is part of the group: a force push produces more than one run for
+# the same branch, and without the sha they would cancel each other instead of
+# reporting on the commit that is actually checked out.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
 
 jobs:
   posix:
     name: ${{ matrix.os }} (${{ matrix.cxx }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
 
     strategy:
       fail-fast: false
@@ -27,15 +40,38 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Build and smoke test
+    - name: Configure and build
       env:
         CXX: ${{ matrix.cxx }}
-      # bash make.sh: does not need the executable bit, and honours CXX
-      run: bash make.sh
+      run: |
+        cmake -S . -B build
+        cmake --build build --parallel
+
+    - name: Check the published artifacts
+      # The POST_BUILD copy is what a consumer of target/ sees; a silent
+      # miss there breaks every downstream project without breaking this build.
+      run: |
+        for header in scadup.h logging.h fileutil.h endtoend.h; do
+          test -f "target/include/$header" || { echo "missing target/include/$header"; exit 1; }
+        done
+        ls target/lib/libscadup.* > /dev/null || { echo "missing target/lib/libscadup.*"; exit 1; }
+        echo "published artifacts: OK"
+
+    - name: Smoke test
+      # Pub/Sub round trip (broadcast and unicast) plus a brokerless P2P file push
+      run: bash ci/smoke-test.sh build
+
+    - name: Functional tests
+      # C++ API suite: broadcast, unicast, binary and 1MB payloads, concurrent
+      # subscribers, broker restart, static exit(), E2E transfer in both
+      # directions and the LAN discovery beacon
+      working-directory: build
+      run: ctest --output-on-failure -R functional
 
   windows:
     name: windows-latest (msvc)
     runs-on: windows-latest
+    timeout-minutes: 20
 
     steps:
     - uses: actions/checkout@v4
@@ -45,5 +81,40 @@ jobs:
       # raise an interactive prompt and hang the job (ephemeral VM).
       run: netsh advfirewall set allprofiles state off
 
-    - name: Build and smoke test
-      run: .\make.bat
+    - name: Configure and build
+      run: |
+        cmake -S . -B build
+        cmake --build build --config Release
+
+    - name: Check the published artifacts
+      run: |
+        foreach ($header in @("scadup.h", "logging.h", "fileutil.h", "endtoend.h")) {
+          $path = Join-Path "target/include" $header
+          if (-not (Test-Path $path)) { Write-Error "missing $path"; exit 1 }
+        }
+        $dll = Get-ChildItem -Path "target\lib" -Recurse -Filter "scadup.dll" -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $dll) { Write-Error "missing scadup.dll under target\lib"; exit 1 }
+        Write-Host "published artifacts: OK"
+
+    - name: Check the runtime layout
+      # Windows has no rpath: the loader finds the DLL only next to the exe, so
+      # a misplaced DLL breaks the run below with a cryptic loader error.
+      run: |
+        $exe = Get-ChildItem -Path "build\test" -Recurse -Filter "scadup.exe" -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if (-not $exe) { Write-Error "scadup.exe not found under build\test"; exit 1 }
+        $dll = Join-Path $exe.Directory.FullName "scadup.dll"
+        if (-not (Test-Path $dll)) { Write-Error "scadup.dll is not next to $($exe.FullName)"; exit 1 }
+        Write-Host "runtime layout: OK"
+
+    - name: Smoke test
+      # Pub/Sub round trip (broadcast and unicast) plus a brokerless P2P file push
+      run: powershell -ExecutionPolicy Bypass -File ci\smoke-test.ps1
+
+    - name: Functional tests
+      # C++ API suite: broadcast, unicast, binary and 1MB payloads, concurrent
+      # subscribers, broker restart, static exit(), E2E transfer in both
+      # directions and the LAN discovery beacon
+      working-directory: build
+      run: ctest -C Release --output-on-failure -R functional
